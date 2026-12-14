@@ -1,6 +1,6 @@
 import streamlit as st
 import streamlit.components.v1 as components
-import html, sqlite3, json, calendar, re
+import html, sqlite3, json, calendar, re, uuid, hashlib, shutil, urllib.request, os
 from datetime import datetime, date, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -10,6 +10,58 @@ st.set_page_config(
     page_icon="💠",
     layout="wide",
     initial_sidebar_state="collapsed"
+)
+
+# =========================================================
+# PER-DEVICE IDENTITY  (every phone / browser gets its own private data)
+# =========================================================
+def _resolve_device_id():
+    """Each browser gets a random private ID stored in a cookie. All trades, journal,
+    settings and checklist are saved under that ID, so two phones never see each other's data."""
+    existing = st.session_state.get("device_id")
+    if existing:
+        return existing
+    found = None
+    cookies_ok = hasattr(st, "context") and hasattr(st.context, "cookies")
+    try:
+        if cookies_ok:
+            found = st.context.cookies.get("bb_device_id")
+        else:  # very old Streamlit: fall back to a URL parameter
+            found = st.query_params.get("dev")
+    except Exception:
+        found = None
+    clean = re.sub(r"[^a-f0-9]", "", str(found or "").lower())
+    if not (16 <= len(clean) <= 64):
+        clean = uuid.uuid4().hex
+        if not cookies_ok:
+            try:
+                st.query_params["dev"] = clean
+            except Exception:
+                pass
+    st.session_state["device_id"] = clean
+    return clean
+
+
+DEVICE_ID = _resolve_device_id()
+
+# Save the ID in this browser so the same phone always comes back to its own data
+components.html(
+    f"""
+    <script>
+    (function() {{
+        try {{
+            const id = {json.dumps(DEVICE_ID)};
+            const pd = window.parent.document;
+            if (!/(^|; )bb_device_id=/.test(pd.cookie)) {{
+                const secure = (window.parent.location.protocol === 'https:') ? '; Secure' : '';
+                pd.cookie = 'bb_device_id=' + id + '; max-age=315360000; path=/; SameSite=Lax' + secure;
+            }}
+        }} catch (e) {{}}
+    }})();
+    </script>
+    """,
+    height=0,
+    width=0
 )
 
 # Interactive Futuristic Cursor Spotlight
@@ -64,6 +116,16 @@ st.markdown("""
     --gray: #94A3B8;
     --white: #F8FAFC;
 }
+
+/* No typing cursor / text-selection caret on normal page text (inputs still work) */
+html, body, .stApp { caret-color: transparent; }
+.stApp *:not(input):not(textarea):not([contenteditable="true"]):not(code):not(pre) {
+    -webkit-user-select: none;
+    user-select: none;
+    caret-color: transparent;
+}
+input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; caret-color: auto; }
+code, pre, [data-testid="stCodeBlock"] * { -webkit-user-select: text; user-select: text; }
 
 html, body, [class*="css"] {
     font-family: 'Inter', sans-serif;
@@ -634,8 +696,15 @@ CRYPTO_ASSETS = [
     "XAUUSD", "EURUSD", "GBPUSD", "AUDCAD.x", "NAS100", "US30", "Other / Custom"
 ]
 TRADING_SESSIONS = ["Asian", "London", "New York"]
-DEFAULT_CHECKLIST = ["Checked higher timeframe", "Risk within limits", "Fits my trading plan", "Key levels identified", "Economic calendar checked"]
-DB_PATH = Path(__file__).with_name("crypto_risk_ai.db")
+
+
+def _cc():
+    """Currency code of the active account (INR, AED, USD ...). Used in every money label."""
+    return st.session_state.get("account_currency", "USD")
+
+DATA_DIR = Path(__file__).with_name("data")
+LEGACY_DB_PATH = Path(__file__).with_name("crypto_risk_ai.db")   # old single shared database
+SHARED_DB_PATH = DATA_DIR / "shared_market.db"                   # live news cache (same for everyone)
 
 WORLD_TIMEZONES = [
     {"label": "India (New Delhi / Mumbai)", "code": "IST", "tz": "Asia/Kolkata", "keywords": "india ist delhi mumbai bangalore kolkata jaipur"},
@@ -651,6 +720,121 @@ WORLD_TIMEZONES = [
     {"label": "Saudi Arabia (Riyadh)", "code": "AST", "tz": "Asia/Riyadh", "keywords": "saudi arabia riyadh ast"},
     {"label": "UTC / GMT Global", "code": "UTC", "tz": "UTC", "keywords": "utc gmt global world"}
 ]
+
+
+# ---------------------------------------------------------
+# WORLD CLOCK: every country + its major time zones (exact time + DST from the IANA database)
+# The first 12 entries above keep their position, so a saved timezone choice never changes.
+# ---------------------------------------------------------
+_TZ_COUNTRIES = {
+    "Afghanistan": ["Asia/Kabul"], "Albania": ["Europe/Tirane"], "Algeria": ["Africa/Algiers"], "Angola": ["Africa/Luanda"],
+    "Argentina": ["America/Argentina/Buenos_Aires"], "Armenia": ["Asia/Yerevan"],
+    "Australia": ["Australia/Sydney", "Australia/Melbourne", "Australia/Brisbane", "Australia/Adelaide", "Australia/Darwin", "Australia/Perth", "Australia/Hobart"],
+    "Austria": ["Europe/Vienna"], "Azerbaijan": ["Asia/Baku"], "Bahamas": ["America/Nassau"], "Bahrain": ["Asia/Bahrain"],
+    "Bangladesh": ["Asia/Dhaka"], "Barbados": ["America/Barbados"], "Belarus": ["Europe/Minsk"], "Belgium": ["Europe/Brussels"],
+    "Belize": ["America/Belize"], "Bhutan": ["Asia/Thimphu"], "Bolivia": ["America/La_Paz"], "Bosnia and Herzegovina": ["Europe/Sarajevo"],
+    "Botswana": ["Africa/Gaborone"],
+    "Brazil": ["America/Sao_Paulo", "America/Manaus", "America/Fortaleza", "America/Recife", "America/Bahia", "America/Belem", "America/Cuiaba", "America/Campo_Grande", "America/Porto_Velho", "America/Rio_Branco", "America/Noronha"],
+    "Brunei": ["Asia/Brunei"], "Bulgaria": ["Europe/Sofia"], "Cambodia": ["Asia/Phnom_Penh"], "Cameroon": ["Africa/Douala"],
+    "Canada": ["America/Toronto", "America/Vancouver", "America/Edmonton", "America/Winnipeg", "America/Regina", "America/Halifax", "America/St_Johns"],
+    "Cape Verde": ["Atlantic/Cape_Verde"], "Chile": ["America/Santiago"], "China": ["Asia/Shanghai", "Asia/Urumqi"],
+    "Colombia": ["America/Bogota"], "Congo (DR)": ["Africa/Kinshasa"], "Costa Rica": ["America/Costa_Rica"], "Croatia": ["Europe/Zagreb"],
+    "Cuba": ["America/Havana"], "Cyprus": ["Asia/Nicosia"], "Czech Republic": ["Europe/Prague"], "Denmark": ["Europe/Copenhagen"],
+    "Dominican Republic": ["America/Santo_Domingo"], "Ecuador": ["America/Guayaquil", "Pacific/Galapagos"], "Egypt": ["Africa/Cairo"],
+    "El Salvador": ["America/El_Salvador"], "Estonia": ["Europe/Tallinn"], "Ethiopia": ["Africa/Addis_Ababa"], "Fiji": ["Pacific/Fiji"],
+    "Finland": ["Europe/Helsinki"], "France": ["Europe/Paris"], "French Polynesia": ["Pacific/Tahiti"], "Gambia": ["Africa/Banjul"],
+    "Georgia": ["Asia/Tbilisi"], "Germany": ["Europe/Berlin"], "Ghana": ["Africa/Accra"], "Greece": ["Europe/Athens"],
+    "Greenland": ["America/Nuuk"], "Guam": ["Pacific/Guam"], "Guatemala": ["America/Guatemala"], "Guyana": ["America/Guyana"],
+    "Haiti": ["America/Port-au-Prince"], "Honduras": ["America/Tegucigalpa"], "Hong Kong": ["Asia/Hong_Kong"], "Hungary": ["Europe/Budapest"],
+    "Iceland": ["Atlantic/Reykjavik"], "Indonesia": ["Asia/Jakarta", "Asia/Makassar", "Asia/Jayapura"], "Iran": ["Asia/Tehran"],
+    "Iraq": ["Asia/Baghdad"], "Ireland": ["Europe/Dublin"], "Israel": ["Asia/Jerusalem"], "Italy": ["Europe/Rome"],
+    "Ivory Coast": ["Africa/Abidjan"], "Jamaica": ["America/Jamaica"], "Jordan": ["Asia/Amman"],
+    "Kazakhstan": ["Asia/Almaty", "Asia/Aqtobe"], "Kenya": ["Africa/Nairobi"], "Kuwait": ["Asia/Kuwait"], "Kyrgyzstan": ["Asia/Bishkek"],
+    "Laos": ["Asia/Vientiane"], "Latvia": ["Europe/Riga"], "Lebanon": ["Asia/Beirut"], "Libya": ["Africa/Tripoli"],
+    "Lithuania": ["Europe/Vilnius"], "Luxembourg": ["Europe/Luxembourg"], "Macau": ["Asia/Macau"], "Madagascar": ["Indian/Antananarivo"],
+    "Malaysia": ["Asia/Kuala_Lumpur"], "Maldives": ["Indian/Maldives"], "Malta": ["Europe/Malta"], "Mauritius": ["Indian/Mauritius"],
+    "Mexico": ["America/Mexico_City", "America/Cancun", "America/Monterrey", "America/Tijuana", "America/Chihuahua", "America/Mazatlan"],
+    "Moldova": ["Europe/Chisinau"], "Mongolia": ["Asia/Ulaanbaatar"], "Morocco": ["Africa/Casablanca"], "Mozambique": ["Africa/Maputo"],
+    "Myanmar": ["Asia/Yangon"], "Namibia": ["Africa/Windhoek"], "Nepal": ["Asia/Kathmandu"], "Netherlands": ["Europe/Amsterdam"],
+    "New Caledonia": ["Pacific/Noumea"], "New Zealand": ["Pacific/Auckland"], "Nicaragua": ["America/Managua"], "Nigeria": ["Africa/Lagos"],
+    "North Korea": ["Asia/Pyongyang"], "North Macedonia": ["Europe/Skopje"], "Norway": ["Europe/Oslo"], "Oman": ["Asia/Muscat"],
+    "Pakistan": ["Asia/Karachi"], "Palestine": ["Asia/Gaza"], "Panama": ["America/Panama"], "Papua New Guinea": ["Pacific/Port_Moresby"],
+    "Paraguay": ["America/Asuncion"], "Peru": ["America/Lima"], "Philippines": ["Asia/Manila"], "Poland": ["Europe/Warsaw"],
+    "Portugal": ["Europe/Lisbon", "Atlantic/Azores"], "Puerto Rico": ["America/Puerto_Rico"], "Qatar": ["Asia/Qatar"], "Romania": ["Europe/Bucharest"],
+    "Russia": ["Europe/Moscow", "Europe/Kaliningrad", "Asia/Yekaterinburg", "Asia/Novosibirsk", "Asia/Krasnoyarsk", "Asia/Irkutsk", "Asia/Yakutsk", "Asia/Vladivostok", "Asia/Kamchatka"],
+    "Rwanda": ["Africa/Kigali"], "Samoa": ["Pacific/Apia"], "Senegal": ["Africa/Dakar"], "Serbia": ["Europe/Belgrade"], "Seychelles": ["Indian/Mahe"],
+    "Slovakia": ["Europe/Bratislava"], "Slovenia": ["Europe/Ljubljana"], "Somalia": ["Africa/Mogadishu"], "South Africa": ["Africa/Johannesburg"],
+    "South Korea": ["Asia/Seoul"], "Spain": ["Europe/Madrid", "Atlantic/Canary"], "Sri Lanka": ["Asia/Colombo"], "Sudan": ["Africa/Khartoum"],
+    "Suriname": ["America/Paramaribo"], "Sweden": ["Europe/Stockholm"], "Switzerland": ["Europe/Zurich"], "Syria": ["Asia/Damascus"],
+    "Taiwan": ["Asia/Taipei"], "Tajikistan": ["Asia/Dushanbe"], "Tanzania": ["Africa/Dar_es_Salaam"], "Thailand": ["Asia/Bangkok"],
+    "Tonga": ["Pacific/Tongatapu"], "Trinidad and Tobago": ["America/Port_of_Spain"], "Tunisia": ["Africa/Tunis"], "Turkey": ["Europe/Istanbul"],
+    "Turkmenistan": ["Asia/Ashgabat"], "Uganda": ["Africa/Kampala"], "Ukraine": ["Europe/Kyiv"],
+    "United Kingdom": ["Europe/London"],
+    "United States": ["America/New_York", "America/Chicago", "America/Denver", "America/Phoenix", "America/Los_Angeles", "America/Anchorage", "Pacific/Honolulu", "America/Detroit"],
+    "Uruguay": ["America/Montevideo"], "Uzbekistan": ["Asia/Tashkent"], "Venezuela": ["America/Caracas"], "Vietnam": ["Asia/Ho_Chi_Minh"],
+    "Yemen": ["Asia/Aden"], "Zambia": ["Africa/Lusaka"], "Zimbabwe": ["Africa/Harare"],
+    "India": ["Asia/Kolkata"], "United Arab Emirates": ["Asia/Dubai"], "Japan": ["Asia/Tokyo"], "Singapore": ["Asia/Singapore"],
+    "Saudi Arabia": ["Asia/Riyadh"],
+}
+_TZ_CITY_NAME = {
+    "Asia/Shanghai": "Beijing / Shanghai", "Asia/Ho_Chi_Minh": "Ho Chi Minh City", "America/Sao_Paulo": "São Paulo",
+    "America/Argentina/Buenos_Aires": "Buenos Aires", "America/St_Johns": "St. John's", "America/Port-au-Prince": "Port-au-Prince",
+    "America/Port_of_Spain": "Port of Spain", "Asia/Kolkata": "New Delhi / Mumbai", "Asia/Dubai": "Dubai / Abu Dhabi",
+    "Asia/Dhaka": "Dhaka", "Asia/Urumqi": "Ürümqi", "Africa/Abidjan": "Abidjan", "Europe/Kyiv": "Kyiv", "Asia/Yangon": "Yangon",
+    "Pacific/Tahiti": "Tahiti", "America/Nuuk": "Nuuk", "Asia/Kathmandu": "Kathmandu", "Pacific/Honolulu": "Honolulu",
+    "America/Mexico_City": "Mexico City", "America/Sao_Paulo ": "São Paulo", "Atlantic/Canary": "Canary Islands",
+    "Atlantic/Azores": "Azores", "Pacific/Galapagos": "Galápagos", "America/Noronha": "Fernando de Noronha",
+}
+
+
+_TZ_ALIASES = {"United States": "usa us america", "United Kingdom": "uk britain england scotland", "United Arab Emirates": "uae emirates dubai",
+               "Czech Republic": "czechia", "South Korea": "korea", "North Korea": "korea", "Ivory Coast": "cote d'ivoire", "Myanmar": "burma",
+               "Netherlands": "holland", "Congo (DR)": "congo drc", "Turkey": "turkiye"}
+
+
+def _tz_offset_str(tz):
+    try:
+        off = datetime.now(ZoneInfo(tz)).utcoffset()
+        mins = int(off.total_seconds() // 60)
+        sign = "+" if mins >= 0 else "-"
+        mins = abs(mins)
+        return f"UTC{sign}{mins // 60:02d}:{mins % 60:02d}"
+    except Exception:
+        return "UTC"
+
+
+def _tz_code_now(item):
+    """Short zone code (IST, BRT, CET...). Original entries keep their fixed code; new ones are read live (DST-correct)."""
+    if item.get("code"):
+        return item["code"]
+    try:
+        n = datetime.now(ZoneInfo(item["tz"])).tzname() or ""
+        return n if (n.isalpha() and len(n) <= 5) else _tz_offset_str(item["tz"])
+    except Exception:
+        return "UTC"
+
+
+def _build_extra_timezones(existing):
+    have = {e["tz"] for e in existing}
+    out = []
+    for country in sorted(_TZ_COUNTRIES):
+        for tz in _TZ_COUNTRIES[country]:
+            if tz in have:
+                continue
+            try:
+                ZoneInfo(tz)
+            except Exception:
+                continue  # this computer's timezone database does not know it
+            city = _TZ_CITY_NAME.get(tz) or tz.split("/")[-1].replace("_", " ")
+            ascii_city = city.replace("ã", "a").replace("ü", "u").replace("á", "a").replace("Ü", "U")
+            out.append({
+                "label": f"{country} · {city}", "code": None, "tz": tz,
+                "keywords": f"{country} {city} {ascii_city} {tz.split('/')[-1].replace('_', ' ')} {_TZ_ALIASES.get(country, '')}".lower()
+            })
+    return out
+
+
+WORLD_TIMEZONES += _build_extra_timezones(WORLD_TIMEZONES)
 
 
 def get_active_now(tz_name="Asia/Kolkata"):
@@ -793,7 +977,7 @@ def render_performance_svg(points, mode="Equity"):
 
     dots = "".join(
         f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.2" fill="{stroke_col}" stroke="#0A0E18" stroke-width="1.8">'
-        f'<title>{html.escape(str(lbl))}: {v:+,.2f} USD</title></circle>'
+        f'<title>{html.escape(str(lbl))}: {v:+,.2f} {_cc()}</title></circle>'
         for x, y, lbl, v, _ in coords
     )
 
@@ -815,8 +999,45 @@ def infer_session(tr):
     return "Asian" if "asian" in tl else ("New York" if ("new york" in tl or "ny" in tl) else "London")
 
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+def _claim_legacy_db_if_any(target_path):
+    """The very first device to open the updated app inherits your old data once.
+    Every other device starts clean with its own private database."""
+    marker = DATA_DIR / ".legacy_claimed"
+    if LEGACY_DB_PATH.exists() and not marker.exists():
+        try:
+            shutil.copyfile(LEGACY_DB_PATH, target_path)
+            marker.write_text(DEVICE_ID)
+            c = sqlite3.connect(target_path)
+            try:
+                c.execute("DELETE FROM economic_events_live WHERE source != 'Live User/Feed Sync'")
+                c.commit()
+            except Exception:
+                pass
+            c.close()
+        except Exception:
+            pass
+
+
+def _acct_db_path(did, acct_id):
+    """Account 1 ('main') keeps the original file name, so nothing already saved is lost.
+    Every extra account gets its own separate database file."""
+    if acct_id in (None, "", "main"):
+        return DATA_DIR / f"device_{did}.db"
+    safe = re.sub(r"[^a-f0-9]", "", str(acct_id))
+    return DATA_DIR / f"device_{did}__{safe}.db"
+
+
+def get_db(shared=False, account=None):
+    DATA_DIR.mkdir(exist_ok=True)
+    if shared:
+        path = SHARED_DB_PATH
+    else:
+        did = st.session_state.get("device_id") or _resolve_device_id()
+        acct = account or st.session_state.get("account_id") or "main"
+        path = _acct_db_path(did, acct)
+        if not path.exists() and acct == "main":
+            _claim_legacy_db_if_any(path)
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -830,8 +1051,8 @@ def _add_col(conn, tbl, col, kind):
         conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {kind}")
 
 
-def init_database():
-    with get_db() as conn:
+def init_database(account=None):
+    with get_db(account=account) as conn:
         cols_settings = _cols(conn, "app_settings")
         if cols_settings and "key" not in cols_settings:
             conn.execute("DROP TABLE app_settings")
@@ -864,14 +1085,14 @@ def init_database():
         """)
 
 
-def load_persisted_settings():
-    with get_db() as conn:
+def load_persisted_settings(account=None):
+    with get_db(account=account) as conn:
         rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
     return {r["key"]: r["value"] for r in rows}
 
 
-def save_persisted_settings(settings_dict):
-    with get_db() as conn:
+def save_persisted_settings(settings_dict, account=None):
+    with get_db(account=account) as conn:
         for k, v in settings_dict.items():
             conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", (str(k), str(v)))
 
@@ -882,6 +1103,10 @@ def persist_all_state_now():
         "account_risk_percent": float(st.session_state.get("account_risk_percent", 1.0)),
         "global_daily_dd_limit": float(st.session_state.get("global_daily_dd_limit", 5.0)),
         "global_max_dd_limit": float(st.session_state.get("global_max_dd_limit", 10.0)),
+        "account_currency": str(st.session_state.get("account_currency", "USD")),
+        "max_trades_per_day": int(st.session_state.get("max_trades_per_day", 5)),
+        "loss_streak_break": int(st.session_state.get("loss_streak_break", 3)),
+        "min_rr": float(st.session_state.get("min_rr", 2.0)),
         "active_tz_idx": int(st.session_state.get("active_tz_idx", 0)),
         "workspace_page": str(st.session_state.get("workspace_page", "Dashboard")),
         # Risk Calculator Instant & 1s Auto-Saved Values
@@ -893,7 +1118,11 @@ def persist_all_state_now():
         "rc_tp": float(st.session_state.get("rc_tp", 67500.0)),
         "rc_leverage": int(st.session_state.get("rc_leverage", 10)),
         "rc_commission": float(st.session_state.get("rc_commission", 5.0)),
-        "rc_use_live_eq": "1" if st.session_state.get("rc_use_live_eq", True) else "0"
+        "rc_use_live_eq": "1" if st.session_state.get("rc_use_live_eq", True) else "0",
+        # Drawdown alert settings
+        "dd_alert_enabled": "1" if st.session_state.get("dd_alert_enabled", True) else "0",
+        "dd_alert_sound": "1" if st.session_state.get("dd_alert_sound", True) else "0",
+        "dd_alert_threshold": float(st.session_state.get("dd_alert_threshold", 80.0))
     }
     save_persisted_settings(payload)
     st.session_state.last_db_sync_ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
@@ -904,84 +1133,151 @@ def _make_stable_event_key(curr, d_str, hhmm, title):
     return f"live_{curr.lower()}_{d_str}_{hhmm.replace(':', '')}_{slug}"
 
 
-def seed_and_sync_realtime_calendar():
-    now_utc = datetime.now(timezone.utc)
-    today_utc = now_utc.date()
+FEED_URLS = [
+    "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+    "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+]
+FEED_SOURCE = "Live Market Feed (ForexFactory)"
+CUSTOM_SOURCE = "Live User/Feed Sync"
+FEED_REFRESH_SECONDS = 600     # real news is re-downloaded every 10 minutes
+FEED_RETRY_SECONDS = 120       # if a download fails, try again after 2 minutes
+IMPACT_MAP = {"high": "HIGH", "medium": "MED", "low": "LOW"}
 
-    weekly_schedule = {
-        0: [
-            ("10:00", "EUR", "MED", "Eurozone Sentix Investor Confidence", "Current", "-14.2", "-13.5", "-12.8", "MED", "Sentix Macro DB"),
-            ("15:00", "USD", "MED", "US Conference Board Employment Trends", "Current", "108.4", "108.1", "107.9", "MED", "US Macro Feed"),
-            ("21:00", "USD", "HIGH", "Spot BTC & ETH ETF Institutional Net Flow", "Daily", "+$412M", "+$350M", "+$285M", "HIGH", "Institutional ETF DB")
-        ],
-        1: [
-            ("10:00", "EUR", "HIGH", "Eurozone Core CPI Flash Estimate (YoY)", "Current", "2.7%", "2.7%", "2.7%", "HIGH", "Eurostat Live DB"),
-            ("15:00", "USD", "HIGH", "US JOLTS Job Openings", "Current", "7.62M", "7.55M", "7.44M", "HIGH", "BLS Labor Feed"),
-            ("15:00", "USD", "MED", "ISM Manufacturing Prices Paid", "Current", "54.8", "54.2", "53.9", "MED", "ISM Macro Feed")
-        ],
-        2: [
-            ("13:15", "USD", "HIGH", "ADP Non-Farm Employment Change", "Current", "148K", "145K", "152K", "HIGH", "ADP Research DB"),
-            ("15:00", "USD", "HIGH", "ISM Services PMI", "Current", "54.5", "54.1", "56.0", "HIGH", "ISM Macro Feed"),
-            ("15:30", "USD", "LOW", "EIA Crude Oil Inventories", "Current", "-1.4M", "-0.9M", "-1.8M", "LOW", "EIA Energy DB")
-        ],
-        3: [
-            ("13:30", "USD", "HIGH", "US Initial Jobless Claims", "Current", "218K", "220K", "215K", "HIGH", "US Dept of Labor"),
-            ("15:00", "USD", "MED", "Factory Orders (MoM)", "Current", "1.3%", "0.8%", "-0.2%", "MED", "US Census DB"),
-            ("21:30", "USD", "MED", "Federal Reserve Balance Sheet (H.4.1)", "Current", "$2.929T", "—", "$2.941T", "HIGH", "Federal Reserve H.4.1")
-        ],
-        4: [
-            ("10:00", "EUR", "MED", "Eurozone Retail Sales (YoY)", "Current", "—", "1.7%", "2.9%", "MED", "Eurostat Live DB"),
-            ("13:30", "USD", "HIGH", "US Non-Farm Payrolls (NFP)", "Current", "—", "90K", "12K", "EXTREME", "BLS Employment DB"),
-            ("13:30", "USD", "HIGH", "US Unemployment Rate", "Current", "—", "4.1%", "4.1%", "HIGH", "BLS Employment DB"),
-            ("13:30", "USD", "HIGH", "Average Hourly Earnings (YoY)", "Current", "—", "3.1%", "3.1%", "HIGH", "BLS Employment DB"),
-            ("18:00", "USD", "LOW", "Baker Hughes US Oil Rig Count", "Current", "—", "484", "482", "LOW", "Baker Hughes DB")
-        ],
-        5: [
-            ("14:00", "USD", "MED", "CFTC Bitcoin & S&P 500 Speculative Net Positions", "Current", "—", "+16.0K", "+14.2K", "MED", "CFTC COT Feed"),
-            ("18:30", "USD", "LOW", "Global Crypto Stablecoin Supply & On-Chain Liquidity", "Current", "—", "+$1.10B", "+$940M", "LOW", "On-Chain Liquidity DB")
-        ],
-        6: [
-            ("17:00", "USD", "MED", "CME Bitcoin Futures Gap & Open Interest", "Current", "—", "$14.2B", "$13.9B", "MED", "CME Derivatives DB"),
-            ("23:50", "JPY", "HIGH", "Japan GDP Growth Annualized (Final)", "Current", "—", "0.9%", "0.9%", "MED", "Cabinet Office Japan")
-        ]
-    }
 
-    with get_db() as conn:
-        conn.execute("DELETE FROM economic_events_live WHERE source != 'Live User/Feed Sync'")
+def init_shared_db():
+    with get_db(shared=True) as conn:
         conn.execute("""
-            DELETE FROM economic_events_live
-            WHERE rowid NOT IN (
-                SELECT MIN(rowid)
-                FROM economic_events_live
-                GROUP BY utc_dt, currency, LOWER(TRIM(title))
+            CREATE TABLE IF NOT EXISTS economic_events_live (
+                event_key TEXT PRIMARY KEY,
+                utc_dt TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                impact TEXT NOT NULL,
+                title TEXT NOT NULL,
+                period TEXT NOT NULL,
+                actual TEXT DEFAULT '—',
+                forecast TEXT DEFAULT '—',
+                previous TEXT DEFAULT '—',
+                crypto_beta TEXT DEFAULT 'HIGH',
+                source TEXT DEFAULT 'Live Market Feed'
             )
         """)
+        conn.execute("CREATE TABLE IF NOT EXISTS feed_meta (key TEXT PRIMARY KEY, value TEXT)")
 
-        for offset in range(7):
-            target_d = today_utc + timedelta(days=offset)
-            d_str = target_d.isoformat()
-            for hhmm, curr, imp, title, per, actual_v, forecast_v, prev_v, beta, src in weekly_schedule.get(target_d.weekday(), []):
-                ekey = _make_stable_event_key(curr, d_str, hhmm, title)
-                conn.execute("""
-                    INSERT OR REPLACE INTO economic_events_live
-                    (event_key, utc_dt, currency, impact, title, period, actual, forecast, previous, crypto_beta, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (ekey, f"{d_str} {hhmm}", curr, imp, title, per, actual_v, forecast_v, prev_v, beta, src))
+
+def _meta_get(conn, key, default=""):
+    row = conn.execute("SELECT value FROM feed_meta WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _meta_set(conn, key, value):
+    conn.execute("INSERT OR REPLACE INTO feed_meta (key, value) VALUES (?, ?)", (key, str(value)))
+
+
+def _fetch_feed_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (CryptoRiskAI economic calendar)", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _parse_feed_items(items):
+    out = []
+    for it in items or []:
+        try:
+            imp = IMPACT_MAP.get(str(it.get("impact", "")).strip().lower())
+            if not imp:          # skips bank holidays / non-market entries
+                continue
+            raw_dt = str(it.get("date", "")).strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(raw_dt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            dt_utc = dt.astimezone(timezone.utc)
+            title = str(it.get("title", "")).strip()
+            curr = str(it.get("country", "")).strip().upper() or "USD"
+            if not title:
+                continue
+            out.append({
+                "utc_dt": dt_utc.strftime("%Y-%m-%d %H:%M"),
+                "currency": curr,
+                "impact": imp,
+                "title": title,
+                "forecast": str(it.get("forecast") or "").strip() or "—",
+                "previous": str(it.get("previous") or "").strip() or "—",
+                "actual": str(it.get("actual") or "").strip() or "—",
+            })
+        except Exception:
+            continue
+    return out
+
+
+def refresh_live_calendar(force=False):
+    """Downloads the real economic calendar. Safe to call often: it only goes online when the cached copy is old."""
+    now = datetime.now(timezone.utc)
+    with get_db(shared=True) as conn:
+        last_ok = _meta_get(conn, "last_success_ts", "")
+        last_try = _meta_get(conn, "last_attempt_ts", "")
+
+    def _age(ts):
+        try:
+            return (now - datetime.fromisoformat(ts)).total_seconds()
+        except Exception:
+            return 10**9
+
+    if not force:
+        if _age(last_ok) < FEED_REFRESH_SECONDS:
+            return True
+        if _age(last_try) < FEED_RETRY_SECONDS:
+            return False
+
+    with get_db(shared=True) as conn:
+        _meta_set(conn, "last_attempt_ts", now.isoformat())
+
+    events, errors = [], []
+    for url in FEED_URLS:
+        try:
+            events.extend(_parse_feed_items(_fetch_feed_json(url)))
+        except Exception as exc:
+            errors.append(f"{url.rsplit('/', 1)[-1]}: {type(exc).__name__}")
+
+    with get_db(shared=True) as conn:
+        if events:
+            conn.execute("DELETE FROM economic_events_live WHERE source = ?", (FEED_SOURCE,))
+            for ev in events:
+                d_str, hhmm = ev["utc_dt"].split(" ")
+                ekey = _make_stable_event_key(ev["currency"], d_str, hhmm, ev["title"])
+                conn.execute(
+                    "INSERT OR REPLACE INTO economic_events_live (event_key, utc_dt, currency, impact, title, period, actual, forecast, previous, crypto_beta, source) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (ekey, ev["utc_dt"], ev["currency"], ev["impact"], ev["title"], "Current", ev["actual"], ev["forecast"], ev["previous"], ev["impact"], FEED_SOURCE)
+                )
+            _meta_set(conn, "last_success_ts", now.isoformat())
+            _meta_set(conn, "last_error", "; ".join(errors))
+            return True
+        _meta_set(conn, "last_error", "; ".join(errors) or "Feed returned no events")
+        return False
+
+
+def get_calendar_status():
+    with get_db(shared=True) as conn:
+        ok = _meta_get(conn, "last_success_ts", "")
+        err = _meta_get(conn, "last_error", "")
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM economic_events_live WHERE source = ?", (FEED_SOURCE,)).fetchone()["c"]
+    updated = None
+    try:
+        updated = datetime.fromisoformat(ok)
+    except Exception:
+        pass
+    return {"updated": updated, "error": err, "feed_count": cnt}
 
 
 def load_live_economic_events():
-    seed_and_sync_realtime_calendar()
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM economic_events_live ORDER BY utc_dt ASC, title ASC").fetchall()
-    seen = set()
-    unique_events = []
-    for r in rows:
-        d = dict(r)
-        sig = (d["utc_dt"], d["currency"], d["title"].strip().lower())
-        if sig not in seen:
-            seen.add(sig)
-            unique_events.append(d)
-    return unique_events
+    refresh_live_calendar()
+    with get_db(shared=True) as conn:
+        feed_rows = [dict(r) for r in conn.execute("SELECT * FROM economic_events_live ORDER BY utc_dt ASC, title ASC").fetchall()]
+    with get_db() as conn:   # your own manually added / corrected events (private to this device)
+        custom_rows = [dict(r) for r in conn.execute("SELECT * FROM economic_events_live WHERE source = ? ORDER BY utc_dt ASC", (CUSTOM_SOURCE,)).fetchall()]
+    merged = {}
+    for d in feed_rows + custom_rows:       # custom rows come last, so they override the feed
+        merged[(d["utc_dt"], d["currency"], d["title"].strip().lower())] = d
+    return sorted(merged.values(), key=lambda d: (d["utc_dt"], d["title"]))
 
 
 def upsert_custom_economic_event(utc_dt_str, currency, impact, title, period, actual, forecast, previous):
@@ -991,7 +1287,7 @@ def upsert_custom_economic_event(utc_dt_str, currency, impact, title, period, ac
         conn.execute("""
             INSERT OR REPLACE INTO economic_events_live (event_key, utc_dt, currency, impact, title, period, actual, forecast, previous, crypto_beta, source)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (ekey, utc_dt_str, currency, impact, title, period, actual or "—", forecast or "—", previous or "—", "HIGH", "Live User/Feed Sync"))
+        """, (ekey, utc_dt_str, currency, impact, title, period, actual or "—", forecast or "—", previous or "—", "HIGH", CUSTOM_SOURCE))
 
 
 def load_positions(tz_name="Asia/Kolkata", tz_code="IST"):
@@ -1100,7 +1396,497 @@ def delete_journal_trade(tid):
         conn.execute("DELETE FROM trade_journal WHERE id=?", (int(tid),))
 
 
+# =========================================================
+# MULTIPLE TRADING ACCOUNTS  (each account has its own trades, balance, limits & checklist)
+# =========================================================
+def load_accounts():
+    with get_db(account="main") as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)")
+        row = conn.execute("SELECT value FROM app_settings WHERE key='accounts_json'").fetchone()
+    try:
+        accts = json.loads(row["value"]) if row else []
+        accts = [a for a in accts if isinstance(a, dict) and a.get("id")]
+    except Exception:
+        accts = []
+    if not any(a["id"] == "main" for a in accts):
+        accts.insert(0, {"id": "main", "name": "Account 1"})
+    return accts
+
+
+def save_accounts(accts):
+    with get_db(account="main") as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('accounts_json', ?)", (json.dumps(accts),))
+
+
+def _set_active_account_setting(aid):
+    with get_db(account="main") as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('active_account', ?)", (aid,))
+
+
+def _resolve_active_account():
+    if "account_id" not in st.session_state:
+        ids = {a["id"] for a in load_accounts()}
+        with get_db(account="main") as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)")
+            row = conn.execute("SELECT value FROM app_settings WHERE key='active_account'").fetchone()
+        aid = row["value"] if row and row["value"] in ids else "main"
+        st.session_state["account_id"] = aid
+    return st.session_state["account_id"]
+
+
+def switch_account(aid):
+    """Saves the current account, then loads the chosen one with all of ITS data."""
+    persist_all_state_now()
+    page_now = st.session_state.get("workspace_page", "Dashboard")
+    _set_active_account_setting(aid)
+    for k in list(st.session_state.keys()):
+        if k != "device_id":
+            del st.session_state[k]
+    st.session_state["account_id"] = aid
+    st.session_state["nav_target"] = page_now
+
+
+def create_account(name, balance, extra=None):
+    accts = load_accounts()
+    aid = uuid.uuid4().hex[:8]
+    accts.append({"id": aid, "name": name})
+    save_accounts(accts)
+    init_database(account=aid)
+    _payload = {"account_capital": float(balance), "active_tz_idx": int(st.session_state.get("active_tz_idx", 0))}
+    if extra:
+        _payload.update(extra)
+    save_persisted_settings(_payload, account=aid)
+    return aid
+
+
+def delete_account(aid):
+    if aid == "main":
+        return
+    save_accounts([a for a in load_accounts() if a["id"] != aid])
+    try:
+        os.remove(_acct_db_path(st.session_state.get("device_id"), aid))
+    except Exception:
+        pass
+
+
+def rename_account(aid, new_name):
+    accts = load_accounts()
+    for a in accts:
+        if a["id"] == aid:
+            a["name"] = new_name
+    save_accounts(accts)
+
+
+# =========================================================
+# ACCOUNTS & GUARDRAILS · helpers
+# =========================================================
+_CUR_DATA = [
+    ("USD", "$", "US Dollar", "United States"), ("EUR", "€", "Euro", "Eurozone: Germany, France, Italy, Spain"),
+    ("GBP", "£", "Pound Sterling", "United Kingdom"), ("INR", "₹", "Indian Rupee", "India"),
+    ("AUD", "A$", "Australian Dollar", "Australia"), ("CAD", "C$", "Canadian Dollar", "Canada"),
+    ("CHF", "CHF ", "Swiss Franc", "Switzerland"), ("JPY", "¥", "Japanese Yen", "Japan"),
+    ("CNY", "¥", "Chinese Yuan", "China"), ("HKD", "HK$", "Hong Kong Dollar", "Hong Kong"),
+    ("SGD", "S$", "Singapore Dollar", "Singapore"), ("NZD", "NZ$", "New Zealand Dollar", "New Zealand"),
+    ("AED", "AED ", "UAE Dirham", "United Arab Emirates, Dubai"), ("SAR", "SAR ", "Saudi Riyal", "Saudi Arabia"),
+    ("QAR", "QAR ", "Qatari Riyal", "Qatar"), ("KWD", "KWD ", "Kuwaiti Dinar", "Kuwait"),
+    ("BHD", "BHD ", "Bahraini Dinar", "Bahrain"), ("OMR", "OMR ", "Omani Rial", "Oman"),
+    ("ILS", "₪", "Israeli Shekel", "Israel"), ("TRY", "₺", "Turkish Lira", "Turkey"),
+    ("EGP", "E£", "Egyptian Pound", "Egypt"), ("ZAR", "R", "South African Rand", "South Africa"),
+    ("NGN", "₦", "Nigerian Naira", "Nigeria"), ("KES", "KSh ", "Kenyan Shilling", "Kenya"),
+    ("GHS", "GH₵", "Ghanaian Cedi", "Ghana"), ("MAD", "MAD ", "Moroccan Dirham", "Morocco"),
+    ("PKR", "Rs ", "Pakistani Rupee", "Pakistan"), ("BDT", "৳", "Bangladeshi Taka", "Bangladesh"),
+    ("LKR", "Rs ", "Sri Lankan Rupee", "Sri Lanka"), ("NPR", "Rs ", "Nepalese Rupee", "Nepal"),
+    ("AFN", "AFN ", "Afghan Afghani", "Afghanistan"), ("IDR", "Rp ", "Indonesian Rupiah", "Indonesia"),
+    ("MYR", "RM", "Malaysian Ringgit", "Malaysia"), ("THB", "฿", "Thai Baht", "Thailand"),
+    ("VND", "₫", "Vietnamese Dong", "Vietnam"), ("PHP", "₱", "Philippine Peso", "Philippines"),
+    ("KRW", "₩", "South Korean Won", "South Korea"), ("TWD", "NT$", "New Taiwan Dollar", "Taiwan"),
+    ("MMK", "K ", "Myanmar Kyat", "Myanmar"), ("KHR", "៛", "Cambodian Riel", "Cambodia"),
+    ("LAK", "₭", "Lao Kip", "Laos"), ("MNT", "₮", "Mongolian Tugrik", "Mongolia"),
+    ("KZT", "₸", "Kazakhstani Tenge", "Kazakhstan"), ("UZS", "UZS ", "Uzbekistani Som", "Uzbekistan"),
+    ("IRR", "IRR ", "Iranian Rial", "Iran"), ("IQD", "IQD ", "Iraqi Dinar", "Iraq"),
+    ("JOD", "JOD ", "Jordanian Dinar", "Jordan"), ("LBP", "L£", "Lebanese Pound", "Lebanon"),
+    ("RUB", "₽", "Russian Ruble", "Russia"), ("UAH", "₴", "Ukrainian Hryvnia", "Ukraine"),
+    ("PLN", "zł", "Polish Zloty", "Poland"), ("CZK", "Kč", "Czech Koruna", "Czech Republic"),
+    ("HUF", "Ft", "Hungarian Forint", "Hungary"), ("RON", "lei", "Romanian Leu", "Romania"),
+    ("BGN", "лв", "Bulgarian Lev", "Bulgaria"), ("RSD", "RSD ", "Serbian Dinar", "Serbia"),
+    ("SEK", "kr ", "Swedish Krona", "Sweden"), ("NOK", "kr ", "Norwegian Krone", "Norway"),
+    ("DKK", "kr ", "Danish Krone", "Denmark"), ("ISK", "kr ", "Icelandic Krona", "Iceland"),
+    ("MXN", "MX$", "Mexican Peso", "Mexico"), ("BRL", "R$", "Brazilian Real", "Brazil"),
+    ("ARS", "AR$", "Argentine Peso", "Argentina"), ("CLP", "CL$", "Chilean Peso", "Chile"),
+    ("COP", "CO$", "Colombian Peso", "Colombia"), ("PEN", "S/", "Peruvian Sol", "Peru"),
+    ("UYU", "$U", "Uruguayan Peso", "Uruguay"), ("VES", "Bs ", "Venezuelan Bolivar", "Venezuela"),
+    ("DOP", "RD$", "Dominican Peso", "Dominican Republic"), ("JMD", "J$", "Jamaican Dollar", "Jamaica"),
+    ("TTD", "TT$", "Trinidad Dollar", "Trinidad and Tobago"), ("FJD", "FJ$", "Fijian Dollar", "Fiji"),
+    ("MUR", "Rs ", "Mauritian Rupee", "Mauritius"), ("TZS", "TSh ", "Tanzanian Shilling", "Tanzania"),
+    ("UGX", "USh ", "Ugandan Shilling", "Uganda"), ("ETB", "Br ", "Ethiopian Birr", "Ethiopia"),
+    ("DZD", "DZD ", "Algerian Dinar", "Algeria"), ("TND", "TND ", "Tunisian Dinar", "Tunisia"),
+    ("XOF", "CFA ", "West African CFA Franc", "Senegal, Ivory Coast, Mali"),
+]
+CURRENCIES = {c: sym for c, sym, _, _ in _CUR_DATA}
+CURRENCY_INFO = {c: (name, country) for c, _, name, country in _CUR_DATA}
+
+
+def _cur_label(c):
+    n, k = CURRENCY_INFO.get(c, (c, ""))
+    return f"{c} · {n} ({k})" if k else f"{c} · {n}"
+
+
+RISK_PROFILES = {
+    "Conservative": {"account_risk_percent": 0.5, "global_daily_dd_limit": 2.0, "global_max_dd_limit": 5.0, "max_trades_per_day": 3, "loss_streak_break": 2, "min_rr": 2.0},
+    "Moderate":     {"account_risk_percent": 1.0, "global_daily_dd_limit": 4.0, "global_max_dd_limit": 10.0, "max_trades_per_day": 5, "loss_streak_break": 3, "min_rr": 2.0},
+    "Aggressive":   {"account_risk_percent": 2.0, "global_daily_dd_limit": 6.0, "global_max_dd_limit": 12.0, "max_trades_per_day": 10, "loss_streak_break": 4, "min_rr": 1.5},
+}
+
+# each guardrail: the saved session key, the quick-pick chips, and the limits for the "Custom" box
+GR_SPECS = {
+    "risk":   {"canon": "account_risk_percent",  "presets": [0.5, 1, 2, 3],     "kind": "pct", "cmin": 0.05, "cmax": 25.0, "cstep": 0.05},
+    "daily":  {"canon": "global_daily_dd_limit", "presets": [2, 3, 4, 5, 6],   "kind": "pct", "cmin": 0.1,  "cmax": 50.0, "cstep": 0.5},
+    "maxdd":  {"canon": "global_max_dd_limit",   "presets": [5, 8, 10, 12],    "kind": "pct", "cmin": 0.5,  "cmax": 90.0, "cstep": 0.5},
+}
+TOP_CURRENCIES = ["INR", "AED", "USD", "EUR", "GBP", "SAR", "SGD", "AUD", "CAD", "JPY"]
+GR_OTHER = "🔍 Other"
+
+
+def _fm(v, sym="$"):
+    v = float(v)
+    sym = str(sym).replace("$", "&#36;")  # a bare $ would be read as LaTeX by st.markdown
+    return f"{sym}{v:,.0f}" if abs(v - round(v)) < 0.005 else f"{sym}{v:,.2f}"
+
+
+def _gr_label(kind, v):
+    if kind == "pct": return f"{v:g}%"
+    if kind == "int": return f"{int(v)}"
+    return f"1:{v:g}"
+
+
+def _gr_profile(risk_pct):
+    r = float(risk_pct)
+    if r <= 0.5: return "Conservative"
+    if r <= 1.5: return "Moderate"
+    if r <= 2.5: return "Aggressive"
+    return "High-risk"
+
+
+def _gr_init(key):
+    """Fills the draft state for one guardrail from the saved value (only if not already drafted)."""
+    ss, s = st.session_state, GR_SPECS[key]
+    if f"gr_{key}_sel" in ss:
+        return
+    cur = float(RISK_PROFILES["Moderate"][s["canon"]]) if ss.get("gr_add_mode") else float(ss.get(s["canon"]))
+    hit = [p for p in s["presets"] if abs(p - cur) < 1e-9]
+    lbl = _gr_label(s["kind"], hit[0]) if hit else "Custom"
+    ss[f"gr_{key}_sel"] = lbl
+    ss[f"gr_{key}_last"] = lbl
+
+
+def _gr_value(key):
+    ss, s = st.session_state, GR_SPECS[key]
+    sel = ss.get(f"gr_{key}_sel") or ss.get(f"gr_{key}_last")
+    for p in s["presets"]:
+        if sel == _gr_label(s["kind"], p):
+            return int(p) if s["kind"] == "int" else float(p)
+    cus = ss.get(f"gr_{key}_cus")
+    val = cus if cus is not None else ss.get(s["canon"])
+    return int(val) if s["kind"] == "int" else float(val)
+
+
+def _gr_pick(key, label):
+    st.session_state[f"gr_{key}_sel"] = label
+    st.session_state[f"gr_{key}_last"] = label
+
+
+def _gr_row(key, title, desc):
+    ss, s = st.session_state, GR_SPECS[key]
+    opts = [_gr_label(s["kind"], p) for p in s["presets"]] + ["Custom"]
+    sel = ss.get(f"gr_{key}_sel") or ss.get(f"gr_{key}_last")
+    c_txt, c_chip = st.columns([1.05, 1.9], vertical_alignment="center")
+    with c_chip:
+        cols = st.columns(len(opts), gap="small")
+        for i, o in enumerate(opts):
+            with cols[i]:
+                st.button(o, key=f"gr_{key}_b{i}", on_click=_gr_pick, args=(key, o),
+                          type="primary" if o == sel else "secondary", use_container_width=True)
+        if sel == "Custom":
+            base = float(ss.get(s["canon"]))
+            if s["kind"] == "int":
+                st.number_input("Custom value", min_value=int(s["cmin"]), max_value=int(s["cmax"]), value=int(min(max(base, s["cmin"]), s["cmax"])),
+                                step=int(s["cstep"]), key=f"gr_{key}_cus", label_visibility="collapsed")
+            else:
+                st.number_input("Custom value (type your own %)", min_value=float(s["cmin"]), max_value=float(s["cmax"]), value=float(min(max(base, s["cmin"]), s["cmax"])),
+                                step=float(s["cstep"]), key=f"gr_{key}_cus", label_visibility="collapsed")
+    shown = _gr_label(s["kind"], _gr_value(key))
+    with c_txt:
+        st.markdown(f'<div class="gr-row-t">{title}</div><div class="gr-row-d">{desc}</div>'
+                    f'<div class="gr-sel">✓ {shown} selected</div>', unsafe_allow_html=True)
+    st.markdown('<div class="gr-rule"></div>', unsafe_allow_html=True)
+
+
+def _gr_cur_init():
+    ss = st.session_state
+    if "gr_cur_sel" in ss:
+        return
+    cur = "USD" if ss.get("gr_add_mode") else ss.get("account_currency", "USD")
+    if cur not in CURRENCIES: cur = "USD"
+    ss["gr_cur_sel"] = cur if cur in TOP_CURRENCIES else GR_OTHER
+    ss["gr_cur_pending"] = cur  # starting choice inside the search box
+
+
+def _gr_cur_pick(label):
+    st.session_state["gr_cur_sel"] = label
+
+
+def _gr_cur_value():
+    ss = st.session_state
+    sel = ss.get("gr_cur_sel") or "USD"
+    if sel in TOP_CURRENCIES:
+        return sel
+    other = ss.get("gr_cur_other") or ss.get("gr_cur_pending") or "USD"
+    return other if other in CURRENCIES else "USD"
+
+
+def _gr_cur_picker():
+    ss = st.session_state
+    sel = ss.get("gr_cur_sel") or "USD"
+    now = _gr_cur_value()
+    st.markdown('<div class="gr-row-t" style="margin-top:.4rem;">Account currency</div>'
+                '<div class="gr-row-d" style="margin-bottom:.5rem;">Every amount in the app (dashboard, trades, journal, calculator, drawdown, AI) will use this currency.</div>',
+                unsafe_allow_html=True)
+    opts = TOP_CURRENCIES + [GR_OTHER]
+    for r in range(0, len(opts), 6):
+        row = opts[r:r + 6]
+        cols = st.columns(6, gap="small")
+        for i, o in enumerate(row):
+            with cols[i]:
+                st.button(o, key=f"gr_cur_b{r + i}", on_click=_gr_cur_pick, args=(o,),
+                          type="primary" if o == sel else "secondary", use_container_width=True)
+    if sel == GR_OTHER:
+        codes = sorted(CURRENCIES.keys(), key=lambda c: CURRENCY_INFO[c][1])
+        pend = ss.get("gr_cur_pending", "USD")
+        st.selectbox("Search country or currency", codes, index=codes.index(pend) if pend in codes else 0,
+                     key="gr_cur_other", format_func=_cur_label,
+                     help="Click and start typing a country or currency name, e.g. Pakistan, Nepal, Qatar, Yen")
+        now = _gr_cur_value()
+    st.markdown(f'<div class="gr-sel">✓ {html.escape(_cur_label(now))} selected</div>', unsafe_allow_html=True)
+
+
+def _gr_save():
+    ss = st.session_state
+    for k, s in GR_SPECS.items():
+        v = _gr_value(k)
+        ss[s["canon"]] = int(v) if s["kind"] == "int" else float(v)
+    ss["account_capital"] = float(ss.get("gr_balance", ss.get("account_capital", 10000.0)))
+    ss["account_currency"] = _gr_cur_value()
+    msg = "✓ Account and guardrails saved."
+    nm = str(ss.get("gr_name", "")).strip()[:30]
+    accts = load_accounts()
+    cur_name = next((a["name"] for a in accts if a["id"] == ss.get("account_id")), "")
+    if nm and nm != cur_name:
+        if nm.lower() in {a["name"].lower() for a in accts if a["id"] != ss.get("account_id")}:
+            msg = "!Saved, but the name was not changed: you already have an account with this name."
+        else:
+            rename_account(ss.get("account_id"), nm)
+    persist_all_state_now()
+    ss["gr_flash"] = msg
+
+
+def _gr_reset():
+    for k in [k for k in st.session_state.keys() if str(k).startswith("gr_") and k != "gr_flash"]:
+        del st.session_state[k]
+
+
+def _gr_enter_add():
+    _gr_reset()
+    st.session_state["gr_add_mode"] = True
+
+
+def _gr_back():
+    _gr_reset()
+    st.session_state["workspace_page"] = st.session_state.get("acct_back_page", "Dashboard")
+    persist_all_state_now()
+
+
+def _gr_create():
+    ss = st.session_state
+    nm = str(ss.get("gr_name", "")).strip()[:30]
+    accts = load_accounts()
+    if not nm:
+        ss["gr_flash"] = "!Please type a name for the account."
+        return
+    if nm.lower() in {a["name"].lower() for a in accts}:
+        ss["gr_flash"] = "!You already have an account with this name."
+        return
+    extra = {}
+    for k, sp in GR_SPECS.items():
+        v = _gr_value(k)
+        extra[sp["canon"]] = int(v) if sp["kind"] == "int" else float(v)
+    extra["account_currency"] = _gr_cur_value()
+    new_id = create_account(nm, float(ss.get("gr_balance", 10000.0)), extra)
+    switch_account(new_id)
+    ss["nav_target"] = "Accounts"
+
+
+def _acct_snapshot(aid):
+    ss = st.session_state
+    if aid == ss.get("account_id"):
+        return {"bal": float(ss.account_capital), "cur": ss.account_currency, "risk": float(ss.account_risk_percent),
+                "daily": float(ss.global_daily_dd_limit), "maxdd": float(ss.global_max_dd_limit)}
+    try:
+        c = load_persisted_settings(account=aid)
+    except Exception:
+        c = {}
+    cur = c.get("account_currency", "USD")
+    return {"bal": float(c.get("account_capital", 10000.0)), "cur": cur if cur in CURRENCIES else "USD",
+            "risk": float(c.get("account_risk_percent", 1.0)), "daily": float(c.get("global_daily_dd_limit", 5.0)),
+            "maxdd": float(c.get("global_max_dd_limit", 10.0))}
+
+
+def _gr_preview_html(name, bal, sym, cur, d):
+    risk, daily, maxdd = float(d["risk"]), float(d["daily"]), float(d["maxdd"])
+    mt, stk, rr = int(d["trades"]), int(d["streak"]), float(d["rr"])
+    risk_amt, day_amt, dd_amt = bal * risk / 100.0, bal * daily / 100.0, bal * maxdd / 100.0
+    losses_budget = int(day_amt // risk_amt) if risk_amt > 0 else 0
+    profile = _gr_profile(risk)
+    pcls = profile.lower().replace("-", "")
+    frac = min(daily / 10.0, 1.0)
+    arc = 251.3
+    gcol = "#34D399" if daily <= 3 else ("#F59E0B" if daily <= 6 else "#FB7185")
+    dots = "".join('<span class="gr-dot"></span>' for _ in range(min(losses_budget, 12))) or '<span class="gr-dot-none">0, one loss breaks the day</span>'
+    bars = "".join('<span class="gr-seg"></span>' for _ in range(min(mt, 10)))
+    be = 100.0 / (1.0 + rr)
+    note = ""
+    if risk * mt > daily:
+        note = f'<div class="gr-note">If every trade lost, your daily limit ({daily:g}%) would hit after {max(losses_budget, 1)} trade(s), before the {mt} trade cap.</div>'
+    return (
+        '<div class="gr-prev">'
+        f'<div class="gr-prev-top"><div><div class="gr-prev-kick">YOUR GUARDRAILS</div><div class="gr-prev-name">{html.escape(name)}</div></div>'
+        f'<span class="gr-chip gr-chip-{pcls}">{profile}</span></div>'
+        '<div class="gr-prev-hero">'
+        f'<div class="gr-gauge"><svg viewBox="0 0 200 118" width="100%"><path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="rgba(148,163,184,.16)" stroke-width="14" stroke-linecap="round"/>'
+        f'<path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="{gcol}" stroke-width="14" stroke-linecap="round" stroke-dasharray="{frac * arc:.1f} {arc}"/></svg>'
+        f'<div class="gr-gauge-c"><b>{daily:g}%</b><span>daily limit</span></div></div>'
+        '<div class="gr-prev-nums">'
+        f'<div class="gr-prev-on">On a {_fm(bal, sym)} {html.escape(cur)} account</div>'
+        f'<div class="gr-big">{_fm(risk_amt, sym)}</div><div class="gr-big-s">risk per trade</div>'
+        f'<div class="gr-big">{_fm(day_amt, sym)}</div><div class="gr-big-s">max loss per day</div>'
+        f'<div class="gr-big gr-big-dd">{_fm(dd_amt, sym)}</div><div class="gr-big-s">max drawdown</div></div></div>'
+        f'<div class="gr-prev-line"><span>Loss budget</span><b>{losses_budget} losing trade{"s" if losses_budget != 1 else ""} a day</b></div><div class="gr-dots">{dots}</div>'
+        f'<div class="gr-prev-line"><span>Trades per day</span><b>{mt} max</b></div><div class="gr-segs">{bars}</div>'
+        f'<div class="gr-prev-line"><span>Loss streak break</span><b>after {stk} in a row</b></div>'
+        f'<div class="gr-prev-line"><span>Reward to risk</span><b>1:{rr:g}</b></div>'
+        f'<div class="gr-rr"><div class="gr-rr-r" style="flex:1;"></div><div class="gr-rr-g" style="flex:{rr:g};"></div></div>'
+        f'<div class="gr-prev-foot">Win {be:.0f}% of trades to break even.</div>{note}'
+        '</div>'
+    )
+
+
+GR_CSS = """
+<style>
+.gr-sec { display:flex; align-items:center; gap:10px; font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:.8rem; letter-spacing:.14em; color:#CBD5E1; margin:.2rem 0 .6rem; }
+.gr-sec-n { display:inline-flex; align-items:center; justify-content:center; min-width:24px; height:24px; border-radius:8px; background:linear-gradient(135deg,#2563EB,#7C3AED); color:#fff; font-size:.78rem; box-shadow:0 6px 16px rgba(79,70,229,.45); }
+.gr-row-t { font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:1.02rem; color:#F8FAFC; }
+.gr-row-d { color:#94A3B8; font-size:.8rem; margin-top:2px; }
+.gr-rule { height:1px; background:linear-gradient(90deg,rgba(148,163,184,.0),rgba(148,163,184,.22),rgba(148,163,184,.0)); margin:.35rem 0 .55rem; }
+
+/* chips (segmented control / radio) */
+div[data-testid="stButtonGroup"] { gap:6px; }
+div[data-testid="stButtonGroup"] button { background:rgba(15,21,35,.9) !important; border:1px solid rgba(148,163,184,.22) !important; color:#CBD5E1 !important; border-radius:10px !important; font-weight:700 !important; min-height:2.35rem; transition:all .15s ease; }
+div[data-testid="stButtonGroup"] button:hover { border-color:rgba(96,165,250,.7) !important; color:#fff !important; }
+div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"],
+div[data-testid="stButtonGroup"] button[kind="segmented_controlActive"] { background:linear-gradient(135deg,#2563EB,#4F46E5) !important; border-color:rgba(147,197,253,.7) !important; color:#fff !important; box-shadow:0 8px 20px rgba(37,99,235,.38); }
+
+/* live preview card */
+.gr-prev { background:linear-gradient(160deg,rgba(18,26,44,.98),rgba(8,12,22,.99)); border:1px solid rgba(148,163,184,.26); border-radius:20px; padding:22px 22px 18px; box-shadow:0 26px 60px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.08); position:relative; overflow:hidden; }
+.gr-prev::before { content:""; position:absolute; inset:-40% -30% auto auto; width:260px; height:260px; background:radial-gradient(circle,rgba(99,102,241,.28),transparent 70%); pointer-events:none; }
+.gr-prev-top { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; }
+.gr-prev-kick { color:#94A3B8; font-size:.68rem; font-weight:800; letter-spacing:.16em; }
+.gr-prev-name { font-family:'Space Grotesk',sans-serif; font-size:1.35rem; font-weight:800; color:#F8FAFC; margin-top:2px; }
+.gr-prev-hero { display:flex; align-items:center; gap:18px; margin:14px 0 8px; padding-bottom:16px; border-bottom:1px solid rgba(148,163,184,.16); }
+.gr-gauge { position:relative; width:46%; min-width:130px; }
+.gr-gauge-c { position:absolute; left:0; right:0; bottom:6%; text-align:center; line-height:1.05; }
+.gr-gauge-c b { display:block; font-family:'Space Grotesk',sans-serif; font-size:1.85rem; font-weight:800; color:#F8FAFC; }
+.gr-gauge-c span { color:#94A3B8; font-size:.78rem; }
+.gr-prev-nums { flex:1; }
+.gr-prev-on { color:#94A3B8; font-size:.78rem; margin-bottom:6px; }
+.gr-big { font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:1.45rem; color:#F8FAFC; line-height:1.1; }
+.gr-big-dd { color:#C4B5FD; }
+.gr-big-s { color:#94A3B8; font-size:.76rem; margin-bottom:7px; }
+.gr-prev-line { display:flex; justify-content:space-between; align-items:center; margin:12px 0 7px; color:#94A3B8; font-size:.88rem; }
+.gr-prev-line b { color:#F8FAFC; font-family:'Space Grotesk',sans-serif; }
+.gr-dots { display:flex; gap:8px; flex-wrap:wrap; }
+.gr-dot { width:20px; height:20px; border-radius:50%; background:#EF4444; box-shadow:0 0 14px rgba(239,68,68,.55); }
+.gr-dot-none { color:#FB7185; font-size:.8rem; font-weight:700; }
+.gr-segs { display:flex; gap:6px; }
+.gr-seg { flex:1; height:8px; border-radius:6px; background:linear-gradient(90deg,#2563EB,#3B82F6); box-shadow:0 0 12px rgba(59,130,246,.45); }
+.gr-rr { display:flex; gap:6px; }
+.gr-rr-r, .gr-rr-g { height:10px; border-radius:6px; }
+.gr-rr-r { background:linear-gradient(90deg,#F97316,#EF4444); }
+.gr-rr-g { background:linear-gradient(90deg,#3B82F6,#2563EB); }
+.gr-prev-foot { color:#94A3B8; font-size:.8rem; margin-top:9px; }
+.gr-note { margin-top:12px; padding:10px 12px; border-radius:12px; background:rgba(245,158,11,.10); border:1px solid rgba(251,191,36,.35); color:#FCD34D; font-size:.78rem; line-height:1.5; }
+
+/* chips + pills */
+.gr-chip { display:inline-block; padding:4px 12px; border-radius:999px; font-size:.74rem; font-weight:800; letter-spacing:.04em; }
+.gr-chip-conservative { background:rgba(16,185,129,.16); border:1px solid rgba(52,211,153,.5); color:#34D399; }
+.gr-chip-moderate { background:rgba(245,158,11,.16); border:1px solid rgba(251,191,36,.5); color:#FBBF24; }
+.gr-chip-aggressive { background:rgba(249,115,22,.16); border:1px solid rgba(251,146,60,.5); color:#FB923C; }
+.gr-chip-highrisk { background:rgba(244,63,94,.16); border:1px solid rgba(251,113,133,.5); color:#FB7185; }
+.gr-pill { display:inline-block; padding:7px 14px; border-radius:999px; font-size:.8rem; font-weight:800; }
+.gr-pill-ok { background:rgba(16,185,129,.14); border:1px solid rgba(52,211,153,.45); color:#34D399; }
+.gr-pill-warn { background:rgba(245,158,11,.14); border:1px solid rgba(251,191,36,.5); color:#FBBF24; }
+
+/* live status tiles */
+.gr-banner { padding:12px 16px; border-radius:14px; font-size:.9rem; margin-bottom:12px; }
+.gr-banner.gr-ok { background:rgba(16,185,129,.10); border:1px solid rgba(52,211,153,.4); color:#6EE7B7; }
+.gr-banner.gr-warn { background:rgba(245,158,11,.10); border:1px solid rgba(251,191,36,.45); color:#FCD34D; }
+.gr-banner.gr-bad { background:rgba(244,63,94,.12); border:1px solid rgba(251,113,133,.55); color:#FDA4AF; }
+.gr-tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; }
+.gr-tile { background:linear-gradient(160deg,rgba(18,26,44,.96),rgba(9,13,22,.98)); border:1px solid rgba(148,163,184,.22); border-radius:16px; padding:14px 16px; }
+.gr-tile-l { color:#94A3B8; font-size:.66rem; font-weight:800; letter-spacing:.12em; }
+.gr-tile-v { font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:1.55rem; color:#F8FAFC; margin:4px 0 8px; }
+.gr-tile-s { color:#94A3B8; font-size:.74rem; margin-top:8px; }
+.gr-bar { height:7px; border-radius:6px; background:rgba(148,163,184,.16); overflow:hidden; }
+.gr-bar-f { height:100%; border-radius:6px; }
+.gr-tile.gr-ok .gr-bar-f { background:linear-gradient(90deg,#10B981,#34D399); }
+.gr-tile.gr-warn .gr-bar-f { background:linear-gradient(90deg,#F59E0B,#FBBF24); }
+.gr-tile.gr-bad .gr-bar-f { background:linear-gradient(90deg,#F43F5E,#FB7185); }
+.gr-tile.gr-bad { border-color:rgba(251,113,133,.55); }
+
+/* account cards */
+.gr-acct { background:linear-gradient(160deg,rgba(18,26,44,.96),rgba(9,13,22,.98)); border:1px solid rgba(148,163,184,.22); border-radius:18px; padding:16px 18px; min-height:176px; margin-bottom:8px; }
+.gr-acct-on { border-color:rgba(96,165,250,.75); box-shadow:0 0 0 1px rgba(96,165,250,.25), 0 18px 40px rgba(37,99,235,.22); }
+.gr-acct-top { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.gr-acct-name { font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:1.08rem; color:#F8FAFC; }
+.gr-live { color:#34D399; font-size:.68rem; font-weight:800; letter-spacing:.1em; }
+.gr-acct-bal { font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:1.7rem; color:#F8FAFC; margin:6px 0 10px; }
+.gr-acct-bal span { color:#94A3B8; font-size:.8rem; font-weight:600; }
+.gr-acct-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-bottom:12px; }
+.gr-acct-grid i { display:block; font-style:normal; color:#94A3B8; font-size:.58rem; font-weight:800; letter-spacing:.1em; }
+.gr-acct-grid b { color:#E2E8F0; font-family:'Space Grotesk',sans-serif; font-size:.98rem; }
+.gr-acct-add { display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; border-style:dashed; border-color:rgba(148,163,184,.4); }
+.gr-add-plus { font-size:2rem; color:#60A5FA; line-height:1; }
+.gr-add-t { font-family:'Space Grotesk',sans-serif; font-weight:800; color:#F8FAFC; margin-top:6px; }
+.gr-add-s { color:#94A3B8; font-size:.78rem; margin-top:4px; max-width:240px; }
+
+.gr-hero { margin:.9rem 0 1rem; padding:22px 26px; border-radius:20px; border:1px solid rgba(148,163,184,.24); background:linear-gradient(135deg,rgba(37,99,235,.20),rgba(124,58,237,.16) 55%,rgba(9,13,22,.9)); box-shadow:0 22px 50px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.08); }
+.gr-hero-k { color:#93C5FD; font-size:.68rem; font-weight:800; letter-spacing:.2em; }
+.gr-hero-t { font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:2rem; color:#F8FAFC; margin:4px 0 2px; }
+.gr-hero-s { color:#CBD5E1; font-size:.9rem; }
+.gr-sel { display:inline-block; margin-top:7px; padding:3px 12px 3px 10px; border-left:3px solid #60A5FA; background:linear-gradient(90deg,rgba(59,130,246,.20),rgba(59,130,246,.02)); color:#BFDBFE; font-size:.76rem; font-weight:800; border-radius:0 8px 8px 0; }
+.gr-mini { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin:.7rem 0 1rem; }
+.gr-mini div { background:rgba(9,13,22,.7); border:1px solid rgba(148,163,184,.2); border-radius:14px; padding:12px 14px; }
+.gr-mini i { display:block; font-style:normal; color:#94A3B8; font-size:.62rem; font-weight:800; letter-spacing:.12em; }
+.gr-mini b { font-family:'Space Grotesk',sans-serif; font-size:1.3rem; color:#F8FAFC; }
+.gr-mini div:last-child b { color:#C4B5FD; }
+</style>
+"""
+
+
+
+_resolve_active_account()
 init_database()
+init_shared_db()
 
 
 def _compute_trade_gross_pnl(symbol, direction, ep, xp, q, exact_pnl=None):
@@ -1277,11 +2063,12 @@ def compute_dynamic_drawdown_buffers(capital, daily_dd_pct, max_dd_pct, metrics)
     effective_max_buf = max(0.0, base_max_buf + total_pnl)
     remaining_max_buf = max(0.0, effective_max_buf - open_risk)
 
+    # Loss is measured against the limit you started the day with; profit made today makes the limit bigger.
     daily_loss_consumed = max(0.0, -today_pnl) + open_risk
-    daily_util_pct = min((daily_loss_consumed / max(effective_daily_buf, 1.0)) * 100.0, 100.0)
+    daily_util_pct = min((daily_loss_consumed / max(base_daily_buf + max(today_pnl, 0.0), 1.0)) * 100.0, 100.0)
 
     max_loss_consumed = max(0.0, -total_pnl) + open_risk
-    max_util_pct = min((max_loss_consumed / max(effective_max_buf, 1.0)) * 100.0, 100.0)
+    max_util_pct = min((max_loss_consumed / max(base_max_buf + max(total_pnl, 0.0), 1.0)) * 100.0, 100.0)
 
     return {
         "base_daily_buf": base_daily_buf,
@@ -1298,65 +2085,239 @@ def compute_dynamic_drawdown_buffers(capital, daily_dd_pct, max_dd_pct, metrics)
     }
 
 
+def _money(v):
+    return f"{v:+,.2f} {st.session_state.get('account_currency', 'USD')}"
+
+
+def parse_checklist_json(raw):
+    try:
+        data = json.loads(raw or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def audit_single_trade_ai(trade, metrics, base_capital):
-    net, gross, fees, ep, xp, direction, session, rating = trade["net_pnl"], trade["gross_pnl"], trade["fees"], trade["entry_price"], trade["exit_price"], trade["direction"], trade["session"], trade["rating"]
+    """Personal AI Coach: explains ONE trade in plain English, using your own history for comparison."""
+    t = trade
+    all_trades = metrics["trades"]
+    others = [x for x in all_trades if x["id"] != t["id"]]
+    net, gross, fees = t["net_pnl"], t["gross_pnl"], t["fees"]
+    ep, xp, direction, session, rating = t["entry_price"], t["exit_price"], t["direction"], t["session"], t["rating"]
+    asset = t["asset"]
+    won = net > 0
+
     move_pct = ((xp - ep) / ep * 100.0) if ep else 0.0
     if direction == "Short":
         move_pct = -move_pct
     eq_imp = (net / max(base_capital, 1.0)) * 100.0
+
     try:
-        checks = json.loads(trade.get("checklist_json") or "{}")
+        hold_days = max((date.fromisoformat(t["close_date"]) - date.fromisoformat(t["trade_date"])).days, 0)
     except Exception:
-        checks = {}
-    unchecked = [i for i in DEFAULT_CHECKLIST if isinstance(checks, dict) and checks and not checks.get(i, True)]
-    mistakes, improvements, strengths = [], [], []
+        hold_days = 0
+    try:
+        weekday = date.fromisoformat(t["trade_date"]).strftime("%A")
+    except Exception:
+        weekday = ""
 
-    if net > 0:
-        strengths.append(f"Clean Profit Execution: Captured {net:+,.2f} USD ({move_pct:+.2f}% directional move) on {trade['asset']}.")
-        if move_pct < 0.8:
-            improvements.append("Partial Profit Scaling: Scale out 50% at 1:1.5 R:R and trail Stop-Loss to breakeven to capture extended trend runners.")
-    else:
-        if abs(eq_imp) > 1.5:
-            mistakes.append(f"Position Over-Sizing: This single trade lost {abs(eq_imp):.2f}% ({net:,.2f} USD) of account equity, exceeding the 1.0% institutional cap.")
-            improvements.append("Strict Position Sizing: Calculate contract quantity via the Risk Calculator prior to entry so any stop-out is capped at 1.0%.")
+    # ---- your own history, used for comparison ----
+    same_asset = [x for x in others if x["asset"] == asset]
+    same_sess = [x for x in others if x["session"] == session]
+    avg_notional = (sum(x["notional"] for x in others) / len(others)) if others else 0.0
+    size_ratio = (t["notional"] / avg_notional) if avg_notional else 1.0
+    ranked = sorted(all_trades, key=lambda x: x["net_pnl"], reverse=True)
+    rank_pos = next((i + 1 for i, x in enumerate(ranked) if x["id"] == t["id"]), 1)
+
+    chron = all_trades  # already sorted oldest -> newest
+    idx = next((i for i, x in enumerate(chron) if x["id"] == t["id"]), 0)
+    before = chron[:idx]
+    prev_trade = before[-1] if before else None
+    losing_streak_before = 0
+    for x in reversed(before):
+        if x["net_pnl"] < 0:
+            losing_streak_before += 1
         else:
-            strengths.append(f"Controlled Risk Discipline: Drawdown was strictly capped at {abs(eq_imp):.2f}% ({net:,.2f} USD), preserving core account capital.")
-            mistakes.append(f"Premature / Counter-Momentum Entry: Price moved {move_pct:+.2f}% against the entry immediately after execution.")
-            improvements.append("HTF Confirmation Filter: Wait for a confirmed liquidity sweep and 15m/1H candle close before entering.")
+            break
+    same_day = [x for x in chron if x["trade_date"] == t["trade_date"]]
+    same_day_before = [x for x in same_day if chron.index(x) < idx]
+    pnl_before_today = sum(x["net_pnl"] for x in same_day_before)
 
-    if gross > 0 and fees > gross * 0.25:
-        mistakes.append(f"Elevated Fee Drag: Commission fees ({fees:,.2f} USD) consumed {(fees / gross * 100):.1f}% of gross profit.")
-        improvements.append("Maker Order Execution: Utilize Limit Post-Only orders instead of market orders to cut commission drag by 50%.")
+    # ---- checklist ----
+    checks = parse_checklist_json(t.get("checklist_json"))
+    ticked = [k for k, v in checks.items() if v]
+    skipped = [k for k, v in checks.items() if not v]
+    auto_logged = (t.get("pre_trade_analysis") or "").strip() == "Closed from Live Open Positions"
 
-    if unchecked:
-        mistakes.append(f"Pre-Trade Checklist Bypassed: {', '.join(unchecked)} were not verified prior to entry.")
-        improvements.append("Mandatory Checklist Gate: Complete all 5 pre-trade verification rules before deploying capital.")
+    # ---- mindset words ----
+    emo_text = (t.get("emotions") or "").lower()
+    bad_words = [w for w in ("fomo", "revenge", "angry", "greed", "greedy", "fear", "scared", "anxious", "nervous", "rushed", "rush", "impatient", "bored", "tilt", "overconfident", "panic") if w in emo_text]
+    good_words = [w for w in ("calm", "patient", "disciplined", "focused", "confident", "plan", "waited", "relaxed") if w in emo_text]
+
+    strengths, mistakes, improvements = [], [], []
+
+    # ---------- result ----------
+    if won:
+        strengths.append(f"You made {_money(net)} on this trade. Price moved {abs(move_pct):.2f}% in your favour.")
     else:
-        strengths.append("100% Pre-Trade Execution Checklist compliance maintained.")
+        strengths.append(f"You lost {abs(net):,.2f} {_cc()}, which is {abs(eq_imp):.2f}% of your account. That is a normal, survivable loss." if abs(eq_imp) <= 1.5 else "You took the loss and logged it honestly. That is the first step to fixing it.")
 
-    if not trade["pre_trade_analysis"].strip() or trade["pre_trade_analysis"] == "Closed from Live Open Positions":
-        mistakes.append("Missing Pre-Trade Thesis: No structured technical setup or invalidation level was documented prior to entry.")
-        improvements.append("Document HTF bias, liquidity zone, and exact stop invalidation before opening every trade.")
+    if not won and abs(eq_imp) > 1.5:
+        mistakes.append(f"This one trade cost {abs(eq_imp):.2f}% of your account. That is too big. Most traders keep one loss to 1% or less.")
+        improvements.append("Before you enter, use the Risk Calculator. It tells you the exact size so a stop loss hit costs you about 1%.")
+    elif not won:
+        mistakes.append(f"Price went {abs(move_pct):.2f}% against you. Ask yourself: did I enter too early, before price confirmed the move?")
+        improvements.append("Wait for one more candle to close in your direction before you enter. It is slower, but it removes many early entries.")
 
-    if not trade["post_trade_review"].strip():
-        mistakes.append("Incomplete Post-Trade Review: No post-execution self-evaluation was logged after closing the position.")
-        improvements.append("Log a concise Post-Trade Review in Trading History evaluating entry timing and exit management.")
+    if won and move_pct < 0.8:
+        improvements.append("You won, but the move was small. Try taking half the profit at 1.5x your risk and moving your stop loss to your entry price, so a winner can never turn into a loser.")
 
-    sp = metrics["session_stats"].get(session, {})
-    if sp.get("trades", 0) >= 2 and sp.get("pnl", 0.0) < 0:
-        mistakes.append(f"Underperforming Session ({session}): Historical net P&L in the {session} session is {sp['pnl']:+,.2f} USD.")
-        improvements.append(f"Reduce position size by 50% during {session} hours or focus capital on your highest-expectancy session.")
+    # ---------- fees ----------
+    fee_share = (fees / abs(gross) * 100.0) if gross else 0.0
+    if gross > 0 and fees > gross * 0.25:
+        mistakes.append(f"Fees took {fee_share:.0f}% of your profit ({fees:,.2f} {_cc()} out of {gross:,.2f} {_cc()}).")
+        improvements.append("Use limit orders instead of market orders. They usually have lower fees.")
+    elif fees > 0 and gross <= 0:
+        mistakes.append(f"You also paid {fees:,.2f} {_cc()} in fees on a losing trade, so the real loss is a little bigger.")
+
+    # ---------- checklist ----------
+    if checks:
+        if skipped:
+            mistakes.append(f"You did not tick {len(skipped)} item(s) of your own checklist: {', '.join(skipped)}.")
+            improvements.append("Do not press the buy/sell button until every box on your checklist is ticked. You wrote these rules for a reason.")
+        else:
+            strengths.append(f"You ticked all {len(ticked)} items on your pre-trade checklist. That is real discipline.")
+    elif not auto_logged:
+        improvements.append("Create a Pre-Trade Checklist in the Trade page and tick it before each trade. This trade has no checklist saved.")
+
+    # ---------- notes & review ----------
+    if not t["post_trade_review"].strip():
+        mistakes.append("You did not write a post-trade review. Without it, the same mistake is easy to repeat.")
+        improvements.append("Write 2 lines after every trade: what went well, and what you would change.")
+    else:
+        strengths.append("You wrote a post-trade review. Reviewing trades is how traders improve.")
+
+    # ---------- mindset ----------
+    if bad_words:
+        mistakes.append(f"Your notes mention: {', '.join(bad_words)}. Trading in that state usually leads to bad entries.")
+        improvements.append("When you feel this way, stop for 15 minutes, take a walk, then look at the chart again.")
+    elif good_words:
+        strengths.append(f"Your mindset notes look healthy ({', '.join(good_words)}).")
 
     if rating < 6.5:
-        mistakes.append(f"Sub-Optimal Setup Rating ({rating:.1f}/10): Indicates impulsive or FOMO-driven execution.")
-        improvements.append("Restrict execution exclusively to A+ setups rated 8.0/10 or higher.")
+        mistakes.append(f"You scored your own execution {rating:.1f}/10. That tells me you were not happy with how you took this trade.")
+        improvements.append("Only trade setups that you would score 8/10 or higher. Skip the rest.")
+    elif rating >= 8 and not won:
+        strengths.append(f"You rated the execution {rating:.1f}/10 even though it lost. A good process can still lose. Judge yourself on the process, not on one result.")
+
+    # ---------- habits ----------
+    if len(same_day) >= 4:
+        mistakes.append(f"This was trade {len(same_day_before) + 1} of {len(same_day)} that day. Many trades in one day often means overtrading.")
+        improvements.append("Set a daily limit, for example 3 trades. After that, close the chart.")
+    if prev_trade and prev_trade["net_pnl"] < 0 and not won and prev_trade["trade_date"] == t["trade_date"]:
+        mistakes.append("You took this trade right after a loss on the same day. This is a common 'revenge trade' pattern.")
+        improvements.append("After a loss, wait at least 30 minutes before the next trade.")
+    if losing_streak_before >= 3:
+        mistakes.append(f"You had lost {losing_streak_before} trades in a row before this one. Trading while on a losing streak is risky.")
+        improvements.append("After 3 losses in a row, stop for the day and review your trades.")
+    if size_ratio >= 1.8 and len(others) >= 2:
+        mistakes.append(f"This position was {size_ratio:.1f}x bigger than your usual trade size.")
+        improvements.append("Keep your size steady. Raise it only when you have a long run of good results.")
+    elif size_ratio <= 0.5 and len(others) >= 2 and won:
+        improvements.append(f"This position was only {size_ratio:.1f}x your usual size, so the win was small. When your setup is strong, you can use your normal size.")
+
+    sp = metrics["session_stats"].get(session, {})
+    if sp.get("trades", 0) >= 3 and sp.get("pnl", 0.0) < 0:
+        mistakes.append(f"Overall you are losing money in the {session} session ({_money(sp['pnl'])}).")
+        improvements.append(f"Trade smaller, or skip, the {session} session until your results improve.")
+
+    if t["rr_target"] < 1.5:
+        mistakes.append(f"Your planned reward-to-risk was only 1 : {t['rr_target']:.1f}. You need to win very often for that to pay off.")
+        improvements.append("Aim for at least 1 : 2. That means your target is double your stop loss distance.")
 
     if not mistakes:
-        mistakes.append("Zero major risk or execution deviations detected — disciplined institutional execution.")
+        mistakes.append("I could not find any clear mistake in this trade. Good job.")
     if not improvements:
-        improvements.append("Maintain this exact risk sizing, session selectivity, and execution discipline across upcoming setups.")
+        improvements.append("Keep doing exactly what you did here: same size, same checks, same patience.")
 
-    return {"move_pct": move_pct, "strengths": strengths, "mistakes": mistakes, "improvements": improvements}
+    # ---------- deep dive sections ----------
+    deep = []
+
+    money = [
+        f"You {'bought' if direction == 'Long' else 'sold (short)'} {t['quantity']:.4f} of {asset} at {ep:,.5f} and closed at {xp:,.5f}.",
+        f"Price moved {move_pct:+.2f}% in the direction you wanted. Before fees you made {_money(gross)}.",
+        f"Fees were {fees:,.2f} {_cc()}, so your final result is {_money(net)}.",
+        f"This trade changed your account by {eq_imp:+.2f}% (on {base_capital:,.0f} {_cc()}).",
+    ]
+    if others:
+        money.append(f"Your position was about {size_ratio:.1f}x your normal size ({t['notional']:,.0f} {_cc()} vs {avg_notional:,.0f} {_cc()} on average).")
+    deep.append(("💰", "Money Check", money))
+
+    timing = [f"Session: {session}. Day: {weekday or 'n/a'}. You held the trade for {'less than a day' if hold_days == 0 else f'{hold_days} day(s)'}."]
+    timing.append(f"This was trade number {len(same_day_before) + 1} of {len(same_day)} on {t['trade_date']}.")
+    if same_day_before:
+        timing.append(f"Your earlier trades that day made {_money(pnl_before_today)} before this one.")
+    if prev_trade:
+        timing.append(f"The trade before this one was a {'win' if prev_trade['net_pnl'] > 0 else 'loss'} on {prev_trade['asset']} ({_money(prev_trade['net_pnl'])}).")
+    else:
+        timing.append("This is your first logged trade, so there is nothing to compare with yet.")
+    deep.append(("⏱", "Timing & Habits", timing))
+
+    mind = []
+    mind.append(f"You gave this trade {rating:.1f}/10 for execution.")
+    if won and rating < 6.5:
+        mind.append("You won but scored yourself low. That can mean the win was lucky. Do not copy lucky wins.")
+    elif (not won) and rating >= 8:
+        mind.append("You lost but scored yourself high. That is fine if you followed your plan. A good trade can still lose.")
+    elif won and rating >= 8:
+        mind.append("You won and scored yourself high. Write down exactly what you did, so you can repeat it.")
+    else:
+        mind.append("You lost and scored yourself low. Good that you are honest. Find the one thing you would change.")
+    mind.append(f"Your feelings note: \"{t['emotions'].strip()}\"." if t["emotions"].strip() else "You did not write how you felt. Add one line next time: calm, rushed, scared, or greedy?")
+    deep.append(("🧠", "Mindset Check", mind))
+
+    comp = []
+    if others:
+        comp.append(f"This trade ranks #{rank_pos} out of {len(all_trades)} of your trades by profit.")
+        if same_asset:
+            a_wr = sum(1 for x in same_asset if x["net_pnl"] > 0) / len(same_asset) * 100
+            a_pnl = sum(x["net_pnl"] for x in same_asset)
+            comp.append(f"On {asset} your other {len(same_asset)} trade(s): {a_wr:.0f}% wins, total {_money(a_pnl)}.")
+        else:
+            comp.append(f"This is the first time you traded {asset}.")
+        if same_sess:
+            s_wr = sum(1 for x in same_sess if x["net_pnl"] > 0) / len(same_sess) * 100
+            s_pnl = sum(x["net_pnl"] for x in same_sess)
+            comp.append(f"In the {session} session your other {len(same_sess)} trade(s): {s_wr:.0f}% wins, total {_money(s_pnl)}.")
+        if metrics["avg_winner"] > 0 and won:
+            comp.append(f"Your average winning trade is {_money(metrics['avg_winner'])}. This one was {'above' if net >= metrics['avg_winner'] else 'below'} that.")
+        if metrics["avg_loser"] < 0 and not won:
+            comp.append(f"Your average losing trade is {_money(metrics['avg_loser'])}. This one was {'bigger' if net < metrics['avg_loser'] else 'smaller'} than that.")
+    else:
+        comp.append("Log more trades and I will compare this one with your pairs, sessions and averages.")
+    deep.append(("📊", "Compared With Your Other Trades", comp))
+
+    rules = []
+    if checks:
+        rules.append(f"Checklist: {len(ticked)} of {len(checks)} items ticked.")
+        rules += [f"✅ {k}" for k in ticked] + [f"⬜ Not ticked: {k}" for k in skipped]
+    elif auto_logged:
+        rules.append("This trade was closed from Open Positions, so no checklist was filled in.")
+    else:
+        rules.append("No checklist was saved with this trade.")
+    deep.append(("✅", "Rules & Checklist", rules))
+
+    # ---------- plain summary + next steps ----------
+    verdict = "a winning" if won else "a losing"
+    top_mistake = mistakes[0] if "could not find" not in mistakes[0] else ""
+    summary = (
+        f"This was {verdict} {direction.lower()} trade on {asset} in the {session} session. "
+        f"You ended with {_money(net)} ({eq_imp:+.2f}% of your account). "
+        + (f"The main thing to work on: {top_mistake}" if top_mistake else "Your execution looked clean.")
+    )
+
+    plan = improvements[:4]
+    return {"move_pct": move_pct, "strengths": strengths, "mistakes": mistakes, "improvements": improvements, "deep": deep, "summary": summary, "plan": plan}
 
 
 def _extract_numeric(val_str):
@@ -1471,13 +2432,26 @@ def autonomous_ai_news_research(ev, is_released):
 # =========================================================
 _saved_cfg = load_persisted_settings()
 
+
+def _load_checklist_from_cfg(cfg):
+    try:
+        items = json.loads(cfg.get("pre_trade_checklist", "[]"))
+        return [str(i).strip() for i in items if str(i).strip()]
+    except Exception:
+        return []
+
+
 _init_defaults = [
-    ("workspace_page", _saved_cfg.get("workspace_page", "Dashboard")),
+    ("workspace_page", "Dashboard"),  # every new session starts on the Dashboard
     ("active_tz_idx", int(_saved_cfg.get("active_tz_idx", 0))),
     ("account_capital", float(_saved_cfg.get("account_capital", 200000.0))),
     ("account_risk_percent", float(_saved_cfg.get("account_risk_percent", 1.0))),
     ("global_daily_dd_limit", float(_saved_cfg.get("global_daily_dd_limit", 5.0))),
     ("global_max_dd_limit", float(_saved_cfg.get("global_max_dd_limit", 10.0))),
+    ("account_currency", _saved_cfg.get("account_currency", "USD") if _saved_cfg.get("account_currency", "USD") in CURRENCIES else "USD"),
+    ("max_trades_per_day", int(float(_saved_cfg.get("max_trades_per_day", 5)))),
+    ("loss_streak_break", int(float(_saved_cfg.get("loss_streak_break", 3)))),
+    ("min_rr", float(_saved_cfg.get("min_rr", 2.0))),
     # Risk Calculator Persistent Widget Keys
     ("rc_calc_asset_choice", _saved_cfg.get("rc_calc_asset_choice", "BTCUSDT")),
     ("rc_calc_custom_symbol", _saved_cfg.get("rc_calc_custom_symbol", "")),
@@ -1488,6 +2462,14 @@ _init_defaults = [
     ("rc_leverage", int(_saved_cfg.get("rc_leverage", 10))),
     ("rc_commission", float(_saved_cfg.get("rc_commission", 5.0))),
     ("rc_use_live_eq", _saved_cfg.get("rc_use_live_eq", "1") == "1"),
+    # Drawdown alert + custom pre-trade checklist
+    ("dd_alert_enabled", _saved_cfg.get("dd_alert_enabled", "1") == "1"),
+    ("dd_alert_sound", _saved_cfg.get("dd_alert_sound", "1") == "1"),
+    ("dd_alert_threshold", float(_saved_cfg.get("dd_alert_threshold", 80.0))),
+    ("dd_alert_threshold_int", int(float(_saved_cfg.get("dd_alert_threshold", 80.0)))),
+    ("dd_alert_force_test", False),
+    ("pre_trade_checklist_items", _load_checklist_from_cfg(_saved_cfg)),
+    ("chk_editor_text", "\n".join(_load_checklist_from_cfg(_saved_cfg))),
     # UI Ephemeral States
     ("show_tz_search", False),
     ("tz_search_query", ""),
@@ -1496,6 +2478,7 @@ _init_defaults = [
     ("selected_cal_date", None),
     ("selected_journal_trade_id", None),
     ("show_add_trade_box", False),
+    ("show_add_account", False),
     ("ecal_day_tab", "All"),
     ("selected_ecal_id", None),
     ("show_ecal_sync_box", False),
@@ -1512,7 +2495,7 @@ if hasattr(st, "fragment"):
         persist_all_state_now()
     _one_second_autosave_heartbeat()
 
-pages = ["Dashboard", "Risk Calculator", "Trade", "Drawdown Monitor", "AI Analyst", "Overview"]
+pages = ["Dashboard", "Accounts", "Risk Calculator", "Trade", "Drawdown Monitor", "AI Analyst", "Overview"]
 if "nav_target" in st.session_state:
     tp = st.session_state.pop("nav_target")
     if tp in pages:
@@ -1521,7 +2504,7 @@ if "nav_target" in st.session_state:
 
 active_tz = WORLD_TIMEZONES[st.session_state.active_tz_idx]
 tz_name = active_tz["tz"]
-tz_code = active_tz["code"]
+tz_code = _tz_code_now(active_tz)
 now_local = get_active_now(tz_name)
 now_utc = datetime.now(timezone.utc)
 clean_time_str = now_local.strftime("%I:%M %p")
@@ -1551,7 +2534,7 @@ with nav_tz_col:
         st.rerun()
 with nav_pills_col:
     pill_cols = st.columns([0.95, 1.25, 0.72, 1.42, 0.96, 0.86])
-    for idx, p_name in enumerate(pages):
+    for idx, p_name in enumerate([p for p in pages if p != "Accounts"]):
         with pill_cols[idx]:
             if st.button(
                 p_name,
@@ -1587,6 +2570,14 @@ components.html(
                         if (b.innerText !== targetTxt) b.innerText = targetTxt;
                     }}
                 }});
+                pDoc.querySelectorAll('.tz-live').forEach(el => {{
+                    try {{
+                        const t = new Intl.DateTimeFormat('en-US', {{ timeZone: el.dataset.tz, hour: '2-digit', minute: '2-digit', hour12: true }}).format(now);
+                        if (el.innerText !== t) el.innerText = t;
+                    }} catch (e2) {{}}
+                }});
+                const tzNow = pDoc.getElementById('bb-tz-now-time');
+                if (tzNow && tzNow.innerText !== fmt) tzNow.innerText = fmt;
                 const aiClock = pDoc.getElementById('bb-ai-active-clock');
                 if (aiClock && aiClock.innerText !== fmt) {{
                     aiClock.innerText = fmt;
@@ -1606,12 +2597,14 @@ components.html(
 )
 
 if st.session_state.show_tz_search:
-    _, tz_mid, _ = st.columns([1.2, 2.2, 1.2])
+    _, tz_mid, _ = st.columns([1.0, 2.6, 1.0])
     with tz_mid:
+        st.markdown("<style>" + ".tz-head { display:flex; align-items:center; gap:10px; margin:2px 0 8px; font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:.78rem; letter-spacing:.16em; color:#CBD5E1; }.tz-head b { display:inline-flex; width:26px; height:26px; align-items:center; justify-content:center; border-radius:9px; background:linear-gradient(135deg,#2563EB,#7C3AED); box-shadow:0 6px 16px rgba(79,70,229,.45); }.tz-now { display:flex; justify-content:space-between; align-items:center; gap:14px; margin-top:10px; padding:14px 18px; border-radius:16px; border:1px solid rgba(148,163,184,.26); background:linear-gradient(135deg,rgba(37,99,235,.20),rgba(124,58,237,.14) 60%,rgba(9,13,22,.9)); box-shadow:0 16px 36px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.08); }.tz-now-k { color:#93C5FD; font-size:.62rem; font-weight:800; letter-spacing:.18em; }.tz-now-name { font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:1.15rem; color:#F8FAFC; margin-top:3px; }.tz-now-sub { color:#94A3B8; font-size:.8rem; margin-top:2px; }.tz-now-time { font-family:'Space Grotesk',sans-serif; font-weight:800; font-size:2rem; color:#F8FAFC; text-align:right; line-height:1.05; }.tz-now-time span { display:block; font-size:.74rem; font-weight:600; color:#94A3B8; margin-top:3px; }.tz-res { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:8px; margin:6px 0 10px; }.tz-res div { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 12px; border-radius:12px; border:1px solid rgba(148,163,184,.22); background:rgba(9,13,22,.72); }.tz-res i { font-style:normal; color:#E2E8F0; font-size:.8rem; font-weight:700; }.tz-res small { display:block; color:#94A3B8; font-size:.66rem; font-weight:600; }.tz-res b { font-family:'Space Grotesk',sans-serif; color:#F8FAFC; font-size:.95rem; white-space:nowrap; }" + "</style>", unsafe_allow_html=True)
+        st.markdown('<div class="tz-head"><b>🌍</b>WORLD CLOCK · SEARCH ANY COUNTRY OR CITY</div>', unsafe_allow_html=True)
         q_tz = st.text_input(
             "Search Country / City Timezone",
             value=st.session_state.tz_search_query,
-            placeholder="Search country or city: India, Dubai, USA, London...",
+            placeholder="Search any country or city: Brazil, Spain, Pakistan, Nepal, Tokyo, Dubai...",
             key="tz_search_input_box",
             label_visibility="collapsed"
         )
@@ -1619,9 +2612,22 @@ if st.session_state.show_tz_search:
         ql = q_tz.strip().lower()
         matched_tz = [
             (i, item) for i, item in enumerate(WORLD_TIMEZONES)
-            if not ql or ql in item["label"].lower() or ql in item["keywords"] or ql in item["code"].lower()
-        ] or list(enumerate(WORLD_TIMEZONES))
-        tz_labels = [f"{item['label']} [{item['code']}] — {get_active_now(item['tz']).strftime('%I:%M %p')}" for _, item in matched_tz]
+            if not ql or ql in item["label"].lower() or ql in item["keywords"] or ql in str(item.get("code") or "").lower()
+        ]
+        if not matched_tz:
+            st.warning(f"No country or city found for “{q_tz.strip()}”. Showing every location instead.")
+            matched_tz = list(enumerate(WORLD_TIMEZONES))
+            ql = ""
+        elif ql:
+            st.caption(f"{len(matched_tz)} location(s) found")
+        if ql:
+            _chips = "".join(
+                f'<div><span><i>{html.escape(item["label"])}</i><small>{_tz_offset_str(item["tz"])}</small></span>'
+                f'<b class="tz-live" data-tz="{item["tz"]}">{get_active_now(item["tz"]).strftime("%I:%M %p")}</b></div>'
+                for _, item in matched_tz[:12]
+            )
+            st.markdown(f'<div class="tz-res">{_chips}</div>', unsafe_allow_html=True)
+        tz_labels = [f"{item['label']}   ·   {_tz_offset_str(item['tz'])}" for _, item in matched_tz]
         cur_pos = next((pos for pos, (orig_i, _) in enumerate(matched_tz) if orig_i == st.session_state.active_tz_idx), 0)
         picked_tz_lbl = st.selectbox("Select Timezone", tz_labels, index=cur_pos, key="tz_match_selector", label_visibility="collapsed")
         new_orig_idx = matched_tz[tz_labels.index(picked_tz_lbl)][0]
@@ -1629,30 +2635,92 @@ if st.session_state.show_tz_search:
             st.session_state.active_tz_idx = new_orig_idx
             persist_all_state_now()
             st.rerun()
+        st.markdown(
+            f'<div class="tz-now"><div><div class="tz-now-k">ACTIVE ZONE</div>'
+            f'<div class="tz-now-name">{html.escape(active_tz["label"])}</div>'
+            f'<div class="tz-now-sub">{_tz_offset_str(tz_name)} · {html.escape(tz_code)} · exact local time</div></div>'
+            f'<div class="tz-now-time"><div id="bb-tz-now-time">{clean_time_str}</div><span>{now_local.strftime("%a, %d %b %Y")}</span></div></div>',
+            unsafe_allow_html=True
+        )
 
 st.markdown('</div>', unsafe_allow_html=True)
 
 page = st.session_state.workspace_page
 
+_close_js = r"""
+<script>
+(function() {
+  try {
+    const P = window.parent, pd = P.document;
+    P.__bbClose = {tz: __TZ__, acct: __ACCT__};
+    if (P.__bbCloseBound) return;
+    P.__bbCloseBound = true;
+    const outer = (el) => { let o = null, n = el; while (n && n.parentElement) { n = n.parentElement.closest('[data-testid="stColumn"]'); if (n) o = n; } return o; };
+    const findBtn = (pred) => Array.from(pd.querySelectorAll('button')).find(pred);
+    const closeOpen = (target) => {
+      const s = P.__bbClose; if (!s) return;
+      if (s.tz) {
+        const inp = pd.querySelector('input[aria-label="Search Country / City Timezone"]');
+        const panel = inp ? outer(inp) : null;
+        if (panel && !(target && panel.contains(target))) {
+          const b = findBtn(x => x.innerText && x.innerText.includes('\uD83D\uDD52') && x.innerText.includes('\u25BE'));
+          if (b) b.click();
+          return;
+        }
+      }
+      if (s.acct) {
+        const inp = pd.querySelector('input[aria-label="Account name"]');
+        const panel = inp ? outer(inp) : null;
+        if (panel && !(target && panel.contains(target))) {
+          const b = findBtn(x => x.innerText && x.innerText.trim().endsWith('Back'));
+          if (b) b.click();
+        }
+      }
+    };
+    pd.addEventListener('click', function(e) {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      if (t.closest('button, input, textarea, select, [role="listbox"], [role="option"], [data-baseweb="popover"], [data-baseweb="select"], [data-testid="stNumberInput"]')) return;
+      closeOpen(t);
+    }, true);
+    pd.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeOpen(null); }, true);
+  } catch (err) {}
+})();
+</script>
+""".replace("__TZ__", "true" if st.session_state.get("show_tz_search") else "false").replace("__ACCT__", "true" if page == "Accounts" else "false")
+components.html(_close_js, height=0, width=0)
+
+_all_accounts = load_accounts()
+_active_aid = st.session_state.account_id
+_active_acct_name = next((a["name"] for a in _all_accounts if a["id"] == _active_aid), "Account 1")
+
 st.markdown(
     f'<div class="bb-hero">'
-    f'<div class="bb-eyebrow">QUANTITATIVE EXECUTION &amp; GOVERNANCE SUITE · ACTIVE ZONE: {html.escape(active_tz["label"].upper())} ({tz_code})</div>'
+    f'<div class="bb-eyebrow">QUANTITATIVE EXECUTION &amp; GOVERNANCE SUITE · ACCOUNT: {html.escape(_active_acct_name.upper())} · ACTIVE ZONE: {html.escape(active_tz["label"].upper())} ({tz_code})</div>'
     f'<div class="bb-hero-title">Crypto AI Risk Manager<span class="bb-hero-pill">● INSTANT + 1S SQLITE AUTO-SAVE</span></div>'
     f'<div class="bb-hero-copy">Institutional position sizing, dynamic +Profit / -Loss drawdown buffer governance, manual trade journaling, AI trade coaching, and live economic calendar intelligence.</div>'
     f'</div>',
     unsafe_allow_html=True
 )
 
-with st.expander("⚙ Account & Governance Settings (Instant + 1s Auto-Saved)", expanded=False):
-    a1, a2, a3, a4 = st.columns(4)
-    with a1:
-        capital = st.number_input("Starting Balance (USD)", min_value=1.0, step=100.0, key="account_capital", on_change=persist_all_state_now)
-    with a2:
-        risk_percent = st.number_input("Risk Per Trade (%)", min_value=0.01, max_value=100.0, step=0.1, key="account_risk_percent", on_change=persist_all_state_now)
-    with a3:
-        global_daily_dd_limit = st.number_input("Daily Drawdown Limit (%)", min_value=0.01, max_value=100.0, step=0.5, key="global_daily_dd_limit", on_change=persist_all_state_now)
-    with a4:
-        global_max_dd_limit = st.number_input("Maximum Drawdown Limit (%)", min_value=0.01, max_value=100.0, step=0.5, key="global_max_dd_limit", on_change=persist_all_state_now)
+# ---------- My Accounts: switch between accounts or add more ----------
+# Small account icon (right corner, just under the hero): opens the Accounts panel
+_ic_sp, _ic_btn = st.columns([8.4, 1.6])
+with _ic_btn:
+    _ic_name = _active_acct_name if len(_active_acct_name) <= 13 else _active_acct_name[:12] + "…"
+    if st.button(f"👤 {_ic_name}", key="acct_icon_btn", use_container_width=True, help="Accounts: balance, currency & risk rules"):
+        if st.session_state.workspace_page != "Accounts":
+            st.session_state.acct_back_page = st.session_state.workspace_page
+        _gr_reset()
+        st.session_state.workspace_page = "Accounts"
+        persist_all_state_now()
+        st.rerun()
+
+# Balance, currency, risk rules and account management now live on the "Accounts" page.
+capital = float(st.session_state.account_capital)
+risk_percent = float(st.session_state.account_risk_percent)
+global_daily_dd_limit = float(st.session_state.global_daily_dd_limit)
+global_max_dd_limit = float(st.session_state.global_max_dd_limit)
 
 persist_all_state_now()
 
@@ -1660,6 +2728,102 @@ positions = load_positions(tz_name, tz_code)
 journal = load_journal()
 metrics = compute_connected_metrics(journal, positions, capital, tz_name)
 dd_buffers = compute_dynamic_drawdown_buffers(capital, global_daily_dd_limit, global_max_dd_limit, metrics)
+
+
+def render_drawdown_alert_popup(dd, threshold, sound_on, force_test=False):
+    """Shows a pop-up (and alarm sound) on screen. Each alert level shows only once per day until you recover."""
+    level, title, body = "", "", ""
+    if force_test:
+        level, title, body = "test", "🔔 TEST ALERT", "This is how your drawdown alert will look and sound."
+    elif dd["effective_daily_buf"] <= 0 or dd["remaining_daily_buf"] <= 0:
+        level, title = "breach", "🚨 DAILY DRAWDOWN HIT"
+        body = "Your daily drawdown limit is used up. Close open trades and stop trading for today."
+    elif dd["effective_max_buf"] <= 0 or dd["remaining_max_buf"] <= 0:
+        level, title = "breach", "🚨 MAX DRAWDOWN HIT"
+        body = "Your maximum drawdown limit is used up. Stop trading and review your account."
+    elif dd["daily_util_pct"] >= threshold:
+        level, title = "warn", "⚠️ DAILY DRAWDOWN ALMOST HIT"
+        body = f"You have used {dd['daily_util_pct']:.0f}% of today's drawdown. Only {dd['remaining_daily_buf']:,.2f} {_cc()} is left. Be careful with your next trade."
+    elif dd["max_util_pct"] >= threshold:
+        level, title = "warn", "⚠️ MAX DRAWDOWN ALMOST HIT"
+        body = f"You have used {dd['max_util_pct']:.0f}% of your maximum drawdown. Only {dd['remaining_max_buf']:,.2f} {_cc()} is left."
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            try {{
+                const P = window.parent, D = P.document;
+                const level = {json.dumps(level)};
+                const title = {json.dumps(title)};
+                const body = {json.dumps(body)};
+                const soundOn = {json.dumps(bool(sound_on))};
+                const dayKey = {json.dumps(get_active_now(tz_name).date().isoformat())};
+                const store = P.sessionStorage;
+                const old = D.getElementById('bb-dd-alert-overlay');
+                if (!level) {{
+                    // everything is safe again: re-arm the alerts and remove any old pop-up
+                    Object.keys(store).filter(k => k.indexOf('bb_dd_alert_') === 0).forEach(k => store.removeItem(k));
+                    if (old) old.remove();
+                    if (P._bbDdTimer) {{ clearInterval(P._bbDdTimer); P._bbDdTimer = null; }}
+                    return;
+                }}
+                const key = 'bb_dd_alert_' + level + '_' + dayKey;
+                if (level !== 'test' && store.getItem(key)) return;   // already shown
+                if (level !== 'test') store.setItem(key, '1');
+                if (old) old.remove();
+                if (P._bbDdTimer) {{ clearInterval(P._bbDdTimer); P._bbDdTimer = null; }}
+
+                const color = level === 'breach' ? '#FB7185' : (level === 'warn' ? '#FBBF24' : '#60A5FA');
+                const ov = D.createElement('div');
+                ov.id = 'bb-dd-alert-overlay';
+                ov.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(2,4,10,0.78);display:flex;align-items:center;justify-content:center;padding:18px;backdrop-filter:blur(4px);';
+                const card = D.createElement('div');
+                card.style.cssText = 'max-width:460px;width:100%;background:#0B1020;border:2px solid ' + color + ';border-radius:18px;padding:26px 24px;text-align:center;box-shadow:0 0 60px ' + color + '55;font-family:Inter,sans-serif;';
+                const h = D.createElement('div'); h.textContent = title; h.style.cssText = 'font-size:1.35rem;font-weight:800;color:' + color + ';margin-bottom:10px;';
+                const p = D.createElement('div'); p.textContent = body; p.style.cssText = 'font-size:1rem;line-height:1.5;color:#E2E8F0;margin-bottom:20px;';
+                const btn = D.createElement('button'); btn.textContent = 'OK, I understand'; btn.style.cssText = 'width:100%;padding:13px;border:0;border-radius:11px;background:' + color + ';color:#05070D;font-weight:800;font-size:1rem;cursor:pointer;';
+                card.appendChild(h); card.appendChild(p); card.appendChild(btn); ov.appendChild(card); D.body.appendChild(ov);
+
+                let ctx = null;
+                function tone(freq, start, dur, vol) {{
+                    const o = ctx.createOscillator(), g = ctx.createGain();
+                    o.type = 'square'; o.frequency.value = freq;
+                    g.gain.setValueAtTime(vol, ctx.currentTime + start);
+                    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + start + dur);
+                    o.connect(g); g.connect(ctx.destination);
+                    o.start(ctx.currentTime + start); o.stop(ctx.currentTime + start + dur + 0.02);
+                }}
+                function alarm() {{
+                    try {{
+                        if (!ctx) ctx = new (P.AudioContext || P.webkitAudioContext)();
+                        if (ctx.state === 'suspended') ctx.resume();
+                        if (level === 'breach') {{ tone(988, 0, 0.22, 0.25); tone(740, 0.26, 0.22, 0.25); tone(988, 0.52, 0.22, 0.25); tone(740, 0.78, 0.22, 0.25); }}
+                        else {{ tone(880, 0, 0.18, 0.22); tone(880, 0.28, 0.18, 0.22); }}
+                    }} catch (e) {{}}
+                }}
+                function stop() {{
+                    if (P._bbDdTimer) {{ clearInterval(P._bbDdTimer); P._bbDdTimer = null; }}
+                    ov.remove();
+                }}
+                btn.onclick = stop;
+                if (soundOn) {{
+                    alarm();
+                    let n = 0;
+                    P._bbDdTimer = setInterval(function() {{ n++; if (n > 25) {{ clearInterval(P._bbDdTimer); P._bbDdTimer = null; return; }} alarm(); }}, 1600);
+                    ov.addEventListener('click', function() {{ if (ctx && ctx.state === 'suspended') ctx.resume(); }});
+                }}
+            }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0
+    )
+
+
+_force_dd_test = bool(st.session_state.pop("dd_alert_force_test", False))
+if st.session_state.dd_alert_enabled or _force_dd_test:
+    render_drawdown_alert_popup(dd_buffers, float(st.session_state.dd_alert_threshold), st.session_state.dd_alert_sound, _force_dd_test)
 
 
 # =========================================================
@@ -1712,9 +2876,9 @@ if page == "Dashboard":
         with tf_col1:
             if curve_mode == "Drawdown":
                 max_tf_dd = min([p[1] for p in pts], default=0.0)
-                st.markdown(f'<div class="bb-perf-big" style="color:#EF4444;">{max_tf_dd:,.2f} USD</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="bb-perf-big" style="color:#EF4444;">{max_tf_dd:,.2f} {_cc()}</div>', unsafe_allow_html=True)
             else:
-                st.markdown(f'<div class="bb-perf-big" style="color:{"#34D399" if pp>=0 else "#FB7185"};">{pp:+,.2f} USD</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="bb-perf-big" style="color:{"#34D399" if pp>=0 else "#FB7185"};">{pp:+,.2f} {_cc()}</div>', unsafe_allow_html=True)
 
         st.markdown(render_performance_svg(pts, mode=curve_mode), unsafe_allow_html=True)
         st.markdown(f'<div class="bb-mini-strip"><div class="bb-mini-box"><div class="bb-mini-lbl">AVG WINNER</div><div class="bb-mini-val" style="color:#2563EB;">{metrics["avg_winner"]:,.2f}</div></div><div class="bb-mini-box"><div class="bb-mini-lbl">AVG LOSER</div><div class="bb-mini-val" style="color:#EF4444;">{metrics["avg_loser"]:,.2f}</div></div><div class="bb-mini-box"><div class="bb-mini-lbl">BEST TRADE</div><div class="bb-mini-val" style="color:#2563EB;">{metrics["best_trade"]:,.2f}</div></div><div class="bb-mini-box"><div class="bb-mini-lbl">WORST TRADE</div><div class="bb-mini-val" style="color:#EF4444;">{metrics["worst_trade"]:,.2f}</div></div><div class="bb-mini-box"><div class="bb-mini-lbl">WIN STREAK</div><div class="bb-mini-val" style="color:#F8FAFC;">{metrics["max_win_streak"]}</div></div><div class="bb-mini-box"><div class="bb-mini-lbl">LOSS STREAK</div><div class="bb-mini-val" style="color:#F8FAFC;">{metrics["max_loss_streak"]}</div></div><div class="bb-mini-box"><div class="bb-mini-lbl">RISK:REWARD</div><div class="bb-mini-val" style="color:#2563EB;">1:{metrics["avg_rr"]:.2f}</div></div><div class="bb-mini-box"><div class="bb-mini-lbl">OPEN TRADES</div><div class="bb-mini-val" style="color:#F8FAFC;">{metrics["open_count"]}</div></div></div>', unsafe_allow_html=True)
@@ -1732,7 +2896,7 @@ if page == "Dashboard":
         am_c = "#60A5FA" if metrics["avg_monthly_pnl"] >= 0 else "#FB7185"
 
         left_rows = [
-            ("Total P&L", f"{metrics['realized_pnl']:+,.2f} USD", "#34D399" if metrics["realized_pnl"] >= 0 else "#FB7185"),
+            ("Total P&L", f"{metrics['realized_pnl']:+,.2f} {_cc()}", "#34D399" if metrics["realized_pnl"] >= 0 else "#FB7185"),
             ("Average daily volume", f"{metrics['avg_daily_vol']:,.4f}", "#F8FAFC"),
             ("Average winning trade", f"{metrics['avg_winner']:,.2f}", "#60A5FA"),
             ("Average losing trade", f"{metrics['avg_loser']:,.2f}", "#FB7185"),
@@ -1845,7 +3009,7 @@ if page == "Dashboard":
                     dstats.setdefault(do.day, {"pnl": 0.0, "count": 0})
                     dstats[do.day]["pnl"] += r["net_pnl"]; dstats[do.day]["count"] += 1; mtot += r["net_pnl"]
             except ValueError: pass
-        with mhl: st.markdown(f'<div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;padding-top:4px;"><span style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#F8FAFC;">📅 Trading Calendar</span><span style="font-size:.84rem;color:#94A3B8;font-weight:600;">Monthly: <strong style="color:{"#34D399" if mtot>=0 else "#FB7185"};">{mtot:+,.2f} USD</strong></span></div>', unsafe_allow_html=True)
+        with mhl: st.markdown(f'<div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;padding-top:4px;"><span style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#F8FAFC;">📅 Trading Calendar</span><span style="font-size:.84rem;color:#94A3B8;font-weight:600;">Monthly: <strong style="color:{"#34D399" if mtot>=0 else "#FB7185"};">{mtot:+,.2f} {_cc()}</strong></span></div>', unsafe_allow_html=True)
         with mnl: st.markdown(f'<div style="text-align:center;padding-top:9px;font-weight:800;color:#E2E8F0;font-size:.95rem;">{date(sy, sm, 1).strftime("%B %Y")}</div>', unsafe_allow_html=True)
 
         gcells = [f'<div class="bb-cal-head">{h}</div>' for h in ["M","T","W","T","F","S","S","Weekly"]]
@@ -1897,10 +3061,10 @@ elif page == "Risk Calculator":
     st.markdown('<div class="bb-kicker">CRYPTO RISK AI · POSITION SIZING, MARGIN &amp; RISK-OF-RUIN TELEMETRY</div>', unsafe_allow_html=True)
     st.title("Risk Calculator")
     t1, t2, t3, t4 = st.columns(4)
-    with t1: hud_card("LIVE ACCOUNT EQUITY", f"{metrics['live_equity']:,.2f} USD", f"Base: {capital:,.2f} USD", "#F8FAFC", "EQUITY")
-    with t2: hud_card("RISK BUDGET / TRADE", f"{max(metrics['live_equity'],1.0)*risk_percent/100:,.2f} USD", f"{risk_percent:.2f}% of Live Equity", "#93C5FD", "LOCKED")
-    with t3: hud_card("EFFECTIVE DAILY BUFFER", f"{dd_buffers['remaining_daily_buf']:,.2f} USD", f"Base {dd_buffers['base_daily_buf']:,.0f} {dd_buffers['today_pnl']:+,.0f} Today P&L", "#34D399" if dd_buffers["today_pnl"] >= 0 else "#C4B5FD", "DYNAMIC")
-    with t4: hud_card("ACTIVE OPEN EXPOSURE", f"{metrics['total_exposure']:,.2f} USD", f"{metrics['open_count']} open positions", "#34D399", "OPEN")
+    with t1: hud_card("LIVE ACCOUNT EQUITY", f"{metrics['live_equity']:,.2f} {_cc()}", f"Base: {capital:,.2f} {_cc()}", "#F8FAFC", "EQUITY")
+    with t2: hud_card("RISK BUDGET / TRADE", f"{max(metrics['live_equity'],1.0)*risk_percent/100:,.2f} {_cc()}", f"{risk_percent:.2f}% of Live Equity", "#93C5FD", "LOCKED")
+    with t3: hud_card("EFFECTIVE DAILY BUFFER", f"{dd_buffers['remaining_daily_buf']:,.2f} {_cc()}", f"Base {dd_buffers['base_daily_buf']:,.0f} {dd_buffers['today_pnl']:+,.0f} Today P&L", "#34D399" if dd_buffers["today_pnl"] >= 0 else "#C4B5FD", "DYNAMIC")
+    with t4: hud_card("ACTIVE OPEN EXPOSURE", f"{metrics['total_exposure']:,.2f} {_cc()}", f"{metrics['open_count']} open positions", "#34D399", "OPEN")
 
     st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
     with st.container(border=True):
@@ -1913,7 +3077,7 @@ elif page == "Risk Calculator":
         with c2:
             tp = st.number_input("Take Profit Target (USD)", min_value=0.0001, step=10.0, format="%.5f", key="rc_tp", on_change=persist_all_state_now)
             leverage = st.slider("Leverage (x)", min_value=1, max_value=125, key="rc_leverage", on_change=persist_all_state_now)
-            commission_usd = st.number_input("Commission / Fees ($ USD)", min_value=0.0, step=0.5, format="%.2f", key="rc_commission", on_change=persist_all_state_now)
+            commission_usd = st.number_input(f"Commission / Fees ({_cc()})", min_value=0.0, step=0.5, format="%.2f", key="rc_commission", on_change=persist_all_state_now)
             use_live_eq = st.checkbox("Size using Live Equity (Base + Realized P&L)", key="rc_use_live_eq", on_change=persist_all_state_now)
 
     # Guarantee immediate save on every render pass of Risk Calculator as well
@@ -1940,9 +3104,9 @@ elif page == "Risk Calculator":
         liq_price = entry * (1 - (1 / leverage) + 0.005) if direction == "Long" else entry * (1 + (1 / leverage) - 0.005)
 
         r1, r2, r3, r4 = st.columns(4)
-        with r1: hud_card("OPTIMAL POSITION SIZE", f"{qty:,.4f} {asset.replace('USDT','')}", f"Notional: {pos_val:,.2f} USD", "#F8FAFC", "SIZE")
-        with r2: hud_card("INITIAL MARGIN REQUIRED", f"{margin_req:,.2f} USD", f"Leverage: {leverage}x Isolated", "#93C5FD", "MARGIN")
-        with r3: hud_card("NET PROFIT AT TP", f"+{pot_profit:,.2f} USD", f"R:R 1:{rr_ratio:.2f} (Commission -${est_fees:,.2f})", "#34D399", "REWARD")
+        with r1: hud_card("OPTIMAL POSITION SIZE", f"{qty:,.4f} {asset.replace('USDT','')}", f"Notional: {pos_val:,.2f} {_cc()}", "#F8FAFC", "SIZE")
+        with r2: hud_card("INITIAL MARGIN REQUIRED", f"{margin_req:,.2f} {_cc()}", f"Leverage: {leverage}x Isolated", "#93C5FD", "MARGIN")
+        with r3: hud_card("NET PROFIT AT TP", f"+{pot_profit:,.2f} {_cc()}", f"R:R 1:{rr_ratio:.2f} (Commission -${est_fees:,.2f})", "#34D399", "REWARD")
         with r4: hud_card("EST. LIQUIDATION PRICE", f"{max(liq_price,0):,.2f} USD", f"SL Buffer: {abs(entry-liq_price):,.2f} USD", "#FB7185", "LIQ")
 
         hist_wr = (metrics["win_rate"] / 100.0) if metrics["total_trades"] >= 3 else 0.55
@@ -1965,11 +3129,11 @@ elif page == "Risk Calculator":
             )
 
         if margin_req > sizing_cap:
-            alert("danger", f"Required margin ({margin_req:,.2f} USD) exceeds available equity ({sizing_cap:,.2f} USD). Increase leverage or widen Stop Loss.")
+            alert("danger", f"Required margin ({margin_req:,.2f} {_cc()}) exceeds available equity ({sizing_cap:,.2f} {_cc()}). Increase leverage or widen Stop Loss.")
         elif rr_ratio < 1.5:
             alert("warning", f"Risk-to-Reward is 1:{rr_ratio:.2f}. Professional setups target at least 1:2.0 R:R.")
         else:
-            alert("success", f"Setup validated & persisted: Risking {risk_amt:,.2f} USD ({risk_percent:.2f}%) for +{pot_profit:,.2f} USD target (1:{rr_ratio:.2f} R:R, Commission -${est_fees:,.2f}).")
+            alert("success", f"Setup validated & persisted: Risking {risk_amt:,.2f} {_cc()} ({risk_percent:.2f}%) for +{pot_profit:,.2f} {_cc()} target (1:{rr_ratio:.2f} R:R, Commission -${est_fees:,.2f}).")
 
         if st.button("➕ Deploy Position to Active Open Positions", type="primary", use_container_width=True):
             save_position({"Asset": asset, "Direction": direction, "Entry Price": float(entry), "Stop Loss": float(stop), "Quantity": float(qty), "Leverage": int(leverage)}, tz_name, tz_code)
@@ -1992,7 +3156,7 @@ elif page == "Trade":
         with ap_r:
             st.markdown(
                 f'<div style="text-align:right;font-family:JetBrains Mono,monospace;font-size:.76rem;color:#93C5FD;">'
-                f'Effective Daily Buffer: <strong style="color:#F8FAFC;">{dd_buffers["effective_daily_buf"]:,.2f}</strong> · Buffer Left: <strong style="color:#34D399;">{dd_buffers["remaining_daily_buf"]:,.2f} USD</strong>'
+                f'Effective Daily Buffer: <strong style="color:#F8FAFC;">{dd_buffers["effective_daily_buf"]:,.2f}</strong> · Buffer Left: <strong style="color:#34D399;">{dd_buffers["remaining_daily_buf"]:,.2f} {_cc()}</strong>'
                 f'</div>',
                 unsafe_allow_html=True
             )
@@ -2000,7 +3164,7 @@ elif page == "Trade":
         if not positions:
             alert(
                 "info",
-                f"No active open positions right now. Base Daily Buffer: {dd_buffers['base_daily_buf']:,.2f} USD | Today's Realized P&L: {dd_buffers['today_pnl']:+,.2f} USD | Effective Daily Buffer Available: {dd_buffers['remaining_daily_buf']:,.2f} USD."
+                f"No active open positions right now. Base Daily Buffer: {dd_buffers['base_daily_buf']:,.2f} {_cc()} | Today's Realized P&L: {dd_buffers['today_pnl']:+,.2f} {_cc()} | Effective Daily Buffer Available: {dd_buffers['remaining_daily_buf']:,.2f} {_cc()}."
             )
         else:
             for p in positions:
@@ -2010,7 +3174,7 @@ elif page == "Trade":
                 pc1, pc2 = st.columns([6.5, 3.5], vertical_alignment="center")
                 with pc1:
                     d_cls = "bb-dir-long" if p["Direction"] == "Long" else "bb-dir-short"
-                    st.markdown(f'<div class="bb-sub-box"><div style="display:flex;justify-content:space-between;align-items:center;"><div><strong style="font-size:1.05rem;color:#F8FAFC;">{html.escape(p["Asset"])}</strong> <span class="{d_cls}">{p["Direction"]} {p["Leverage"]}x</span></div><span style="color:#94A3B8;font-size:.76rem;">Opened: {html.escape(p["Created At"])}</span></div><div style="margin-top:8px;color:#CBD5E1;font-size:.84rem;">Entry: <strong>{p["Entry Price"]:,.5f}</strong> · SL: <strong style="color:#FB7185;">{p["Stop Loss"]:,.5f}</strong> · Qty: <strong>{p["Quantity"]:.4f}</strong> · Margin: <strong>{margin_u:,.2f} USD</strong> · Planned Risk: <strong style="color:#C4B5FD;">-{planned_r:,.2f} USD</strong></div></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="bb-sub-box"><div style="display:flex;justify-content:space-between;align-items:center;"><div><strong style="font-size:1.05rem;color:#F8FAFC;">{html.escape(p["Asset"])}</strong> <span class="{d_cls}">{p["Direction"]} {p["Leverage"]}x</span></div><span style="color:#94A3B8;font-size:.76rem;">Opened: {html.escape(p["Created At"])}</span></div><div style="margin-top:8px;color:#CBD5E1;font-size:.84rem;">Entry: <strong>{p["Entry Price"]:,.5f}</strong> · SL: <strong style="color:#FB7185;">{p["Stop Loss"]:,.5f}</strong> · Qty: <strong>{p["Quantity"]:.4f}</strong> · Margin: <strong>{margin_u:,.2f} {_cc()}</strong> · Planned Risk: <strong style="color:#C4B5FD;">-{planned_r:,.2f} {_cc()}</strong></div></div>', unsafe_allow_html=True)
                 with pc2:
                     c_col1, c_col2, c_col3 = st.columns([1.4, 1.1, 0.9])
                     with c_col1:
@@ -2030,7 +3194,7 @@ elif page == "Trade":
                                 "pre_trade_analysis": "Closed from Live Open Positions",
                                 "rr_target": 2.0,
                                 "rating": 8.5,
-                                "checklist_json": json.dumps({i: True for i in DEFAULT_CHECKLIST})
+                                "checklist_json": ""
                             }, tz_name)
                             delete_position(p["db_id"])
                             st.rerun()
@@ -2049,7 +3213,7 @@ elif page == "Trade":
             st.markdown(f'<div style="font-family:Space Grotesk,sans-serif;font-size:1.18rem;font-weight:800;color:#F8FAFC;">🕒 Recent Trades (Today · {now_local.strftime("%d %b %Y")} {tz_code})</div>', unsafe_allow_html=True)
         with rt_r:
             tp_today = metrics["today_realized_pnl"]
-            st.markdown(f'<div style="text-align:right;font-family:Space Grotesk,sans-serif;font-weight:800;font-size:.95rem;color:{"#34D399" if tp_today>=0 else "#FB7185"};">{len(today_trades)} Trade{"s" if len(today_trades)!=1 else ""} Today · {tp_today:+,.2f} USD</div>', unsafe_allow_html=True)
+            st.markdown(f'<div style="text-align:right;font-family:Space Grotesk,sans-serif;font-weight:800;font-size:.95rem;color:{"#34D399" if tp_today>=0 else "#FB7185"};">{len(today_trades)} Trade{"s" if len(today_trades)!=1 else ""} Today · {tp_today:+,.2f} {_cc()}</div>', unsafe_allow_html=True)
 
         if not today_trades:
             st.caption("No trades executed today yet. Click '＋ Add Trade Manually' below to record your trade.")
@@ -2063,13 +3227,40 @@ elif page == "Trade":
                         f'<div class="bb-hist-card">'
                         f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">'
                         f'<div><strong style="color:#F8FAFC;font-size:.98rem;">{html.escape(rtr["asset"])}</strong> <span class="{d_cls}">{rtr["direction"]}</span></div>'
-                        f'<span style="font-family:Space Grotesk,sans-serif;font-weight:800;font-size:1.05rem;color:{rtc};">{rtr["net_pnl"]:+,.2f} USD</span></div>'
+                        f'<span style="font-family:Space Grotesk,sans-serif;font-weight:800;font-size:1.05rem;color:{rtc};">{rtr["net_pnl"]:+,.2f} {_cc()}</span></div>'
                         f'<div style="color:#94A3B8;font-size:.76rem;">{rtr["session"]} · {rtr["entry_price"]:,.5f} → {rtr["exit_price"]:,.5f} · Rating {rtr["rating"]:.1f}/10</div>'
                         f'</div>',
                         unsafe_allow_html=True
                     )
 
     st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+
+    # ---------- My Pre-Trade Checklist (set up once, ticked on every trade) ----------
+    with st.expander("✅ My Pre-Trade Checklist — set up the things you must check before every trade", expanded=not st.session_state.pre_trade_checklist_items):
+        st.caption("Write one thing per line, then press Save. When you click 'Add Trade Manually' these will appear as tick boxes.")
+        st.text_area(
+            "Checklist items (one per line)",
+            key="chk_editor_text",
+            height=150,
+            placeholder="Higher timeframe trend checked\nStop loss is placed\nRisk is 1% or less\nNo big news in the next 30 minutes"
+        )
+        if st.button("💾 Save Checklist", key="save_checklist_btn", type="primary", use_container_width=True):
+            cleaned, seen = [], set()
+            for line in st.session_state.chk_editor_text.splitlines():
+                item = line.strip().lstrip("-•*").strip()
+                if item and item.lower() not in seen:
+                    seen.add(item.lower())
+                    cleaned.append(item)
+            st.session_state.pre_trade_checklist_items = cleaned
+            save_persisted_settings({"pre_trade_checklist": json.dumps(cleaned)})
+            if cleaned:
+                alert("success", f"Checklist saved with {len(cleaned)} item(s). It will show up when you add a trade.")
+            else:
+                alert("info", "Checklist is empty. Add at least one item to use it.")
+        if st.session_state.pre_trade_checklist_items:
+            st.markdown("**Saved checklist:**  " + "  ·  ".join(f"✔ {html.escape(i)}" for i in st.session_state.pre_trade_checklist_items), unsafe_allow_html=True)
+
+    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
 
     jh1, jh2 = st.columns([7.5, 2.5], vertical_alignment="center")
     with jh1:
@@ -2079,10 +3270,14 @@ elif page == "Trade":
             st.session_state.show_add_trade_box = not st.session_state.show_add_trade_box
 
     if st.session_state.show_add_trade_box:
+        st.markdown("#### Log New Completed Trade Manually")
+        # The pair picker sits OUTSIDE the form on purpose: inside a form it cannot react instantly,
+        # so the 'Other / Custom' box would never open.
+        pair_col, _pair_sp = st.columns([1, 2])
+        with pair_col:
+            j_asset = crypto_asset_selector("Asset Pair", key_prefix="j_new", default="BTCUSDT")
         with st.form("add_journal_trade_form"):
-            st.markdown("#### Log New Completed Trade Manually")
-            f1, f2, f3, f4 = st.columns(4)
-            with f1: j_asset = crypto_asset_selector("Asset Pair", key_prefix="j_new", default="BTCUSDT")
+            f2, f3, f4 = st.columns(3)
             with f2: j_dir = st.selectbox("Direction", ["Long", "Short"])
             with f3: j_sess = st.selectbox("Trading Session", TRADING_SESSIONS, index=1)
             with f4: j_date = st.date_input("Trade Date", value=now_local.date())
@@ -2090,20 +3285,26 @@ elif page == "Trade":
             with f5: j_ep = st.number_input("Entry Price", min_value=0.0001, value=65000.0, format="%.5f")
             with f6: j_xp = st.number_input("Exit Price", min_value=0.0001, value=66200.0, format="%.5f")
             with f7: j_qty = st.number_input("Quantity / Lots", min_value=0.0001, value=0.25, format="%.4f")
-            with f8: j_fees = st.number_input("Commission / Fees ($ USD)", min_value=0.0, value=6.5, step=0.5)
+            with f8: j_fees = st.number_input(f"Commission / Fees ({_cc()})", min_value=0.0, value=6.5, step=0.5)
             f9, f10, f11 = st.columns([1.1, 1.1, 2.8])
             with f9: j_rr = st.number_input("Planned R:R", min_value=0.1, value=2.5, step=0.1)
             with f10: j_rat = st.slider("Execution Rating", 1.0, 10.0, 8.5, 0.5)
-            with f11: j_emo = st.text_input("Psychology / Emotion State", placeholder="e.g. Calm, waited for liquidity sweep")
+            with f11: j_emo = st.text_input("How did you feel? (Psychology)", placeholder="e.g. Calm, waited for my setup")
             j_img = st.file_uploader("Upload Trade Chart Screenshot (PNG/JPG)", type=["png", "jpg", "jpeg"])
-            t_col1, t_col2 = st.columns(2)
-            with t_col1: j_pre = st.text_area("Pre-Trade Thesis & Setup", placeholder="HTF bias, entry trigger, stop invalidation...")
-            with t_col2: j_post = st.text_area("Post-Trade Review & Lessons", placeholder="What went well? Any early exit or FOMO?")
-            st.markdown("**Pre-Trade Execution Checklist:**")
-            chk_cols = st.columns(5)
-            chk_map = {item: chk_cols[i].checkbox(item, value=True, key=f"new_chk_{i}") for i, item in enumerate(DEFAULT_CHECKLIST)}
+            j_post = st.text_area("Post-Trade Review & Lessons", placeholder="What went well? What would you change?")
+
+            chk_map = {}
+            if st.session_state.pre_trade_checklist_items:
+                st.markdown("**✅ Pre-Trade Checklist — tick everything you checked before this trade:**")
+                for item in st.session_state.pre_trade_checklist_items:
+                    chk_map[item] = st.checkbox(item, value=False, key="new_chk_" + hashlib.md5(item.encode("utf-8")).hexdigest()[:12])
+            else:
+                st.info("You have no pre-trade checklist yet. Open 'My Pre-Trade Checklist' above, add your items and press Save.")
+
             if st.form_submit_button("💾 Save Trade to History", type="primary", use_container_width=True):
-                if j_asset:
+                if not j_asset:
+                    st.warning("Please type the custom pair symbol (for example NEARUSDT) before saving.")
+                else:
                     save_journal_trade({
                         "trade_date": j_date.isoformat(),
                         "close_date": j_date.isoformat(),
@@ -2114,12 +3315,12 @@ elif page == "Trade":
                         "exit_price": float(j_xp),
                         "quantity": float(j_qty),
                         "fees": float(j_fees),
-                        "pre_trade_analysis": j_pre,
+                        "pre_trade_analysis": "",
                         "post_trade_review": j_post,
                         "emotions": j_emo,
                         "rr_target": float(j_rr),
                         "rating": float(j_rat),
-                        "checklist_json": json.dumps(chk_map),
+                        "checklist_json": json.dumps(chk_map) if chk_map else "",
                         "screenshot": j_img.getvalue() if j_img else None,
                         "screenshot_mime": j_img.type if j_img else None,
                         "screenshot_name": j_img.name if j_img else None
@@ -2135,7 +3336,7 @@ elif page == "Trade":
             d_cls = "bb-dir-long" if tr["direction"] == "Long" else "bb-dir-short"
             badge_icon = "🟢" if tr["net_pnl"] >= 0 else "🟣"
             with st.expander(
-                f"{badge_icon} #{tr['id']}  ·  {tr['trade_date']}  ·  {tr['asset']}  [{tr['direction'].upper()} · {tr['session']}]   |   Net P&L: {tr['net_pnl']:+,.2f} USD   |   R:R 1:{tr['rr_target']:.1f}   |   Score: {tr['rating']:.1f}/10",
+                f"{badge_icon} #{tr['id']}  ·  {tr['trade_date']}  ·  {tr['asset']}  [{tr['direction'].upper()} · {tr['session']}]   |   Net P&L: {tr['net_pnl']:+,.2f} {_cc()}   |   R:R 1:{tr['rr_target']:.1f}   |   Score: {tr['rating']:.1f}/10",
                 expanded=(st.session_state.selected_journal_trade_id == tr["id"])
             ):
                 st.markdown(
@@ -2149,13 +3350,19 @@ elif page == "Trade":
                     f'<div><span style="color:#94A3B8;">EXIT</span><br><strong style="color:#F8FAFC;">{tr["exit_price"]:,.5f}</strong></div>'
                     f'<div><span style="color:#94A3B8;">QTY</span><br><strong style="color:#F8FAFC;">{tr["quantity"]:.4f}</strong></div>'
                     f'<div><span style="color:#94A3B8;">FEES</span><br><strong style="color:#CBD5E1;">-${tr["fees"]:,.2f}</strong></div>'
-                    f'<div><span style="color:#94A3B8;">NET P&amp;L</span><br><strong style="color:{nc};font-size:1.05rem;">{tr["net_pnl"]:+,.2f} USD</strong></div>'
+                    f'<div><span style="color:#94A3B8;">NET P&amp;L</span><br><strong style="color:{nc};font-size:1.05rem;">{tr["net_pnl"]:+,.2f} {_cc()}</strong></div>'
                     f'</div></div>',
                     unsafe_allow_html=True
                 )
                 ec1, ec2, ec3 = st.columns(3)
                 with ec1:
-                    up_pre = st.text_area("Pre-Trade Thesis & Setup", value=tr["pre_trade_analysis"], key=f"ed_pre_{tr['id']}", height=115)
+                    st.markdown("**✅ Pre-Trade Checklist (saved with this trade)**")
+                    _chk = parse_checklist_json(tr.get("checklist_json"))
+                    if _chk:
+                        for _k, _v in _chk.items():
+                            st.markdown(f"{'✅' if _v else '⬜'} {html.escape(_k)}", unsafe_allow_html=True)
+                    else:
+                        st.caption("No checklist was saved with this trade.")
                 with ec2:
                     up_post = st.text_area("Post-Trade Review & Notes", value=tr["post_trade_review"], key=f"ed_post_{tr['id']}", height=115)
                 with ec3:
@@ -2167,10 +3374,10 @@ elif page == "Trade":
                 b_upd, b_ai, b_del = st.columns([2, 2, 1])
                 with b_upd:
                     if st.button("💾 Save Review Updates", key=f"upd_j_{tr['id']}", use_container_width=True):
-                        update_journal_entry(tr["id"], {"pre_trade_analysis": up_pre, "post_trade_review": up_post, "emotions": up_emo, "rating": float(up_rat)})
+                        update_journal_entry(tr["id"], {"post_trade_review": up_post, "emotions": up_emo, "rating": float(up_rat)})
                         st.rerun()
                 with b_ai:
-                    if st.button("🧠 Audit This Trade in AI Analyst", key=f"ai_j_{tr['id']}", type="primary", use_container_width=True):
+                    if st.button("🧠 Review This Trade with Personal AI Coach", key=f"ai_j_{tr['id']}", type="primary", use_container_width=True):
                         st.session_state.selected_journal_trade_id = tr["id"]
                         st.session_state["nav_target"] = "AI Analyst"
                         st.rerun()
@@ -2202,13 +3409,13 @@ elif page == "Drawdown Monitor":
 
     d1, d2, d3, d4 = st.columns(4)
     with d1:
-        hud_card("LIVE ACCOUNT EQUITY", f"{metrics['live_equity']:,.2f} USD", f"Peak Equity: {metrics['peak_equity']:,.2f} USD", "#F8FAFC", "EQUITY")
+        hud_card("LIVE ACCOUNT EQUITY", f"{metrics['live_equity']:,.2f} {_cc()}", f"Peak Equity: {metrics['peak_equity']:,.2f} {_cc()}", "#F8FAFC", "EQUITY")
     with d2:
         daily_col = "#34D399" if today_p > 0 else ("#FB7185" if d_pct >= 80 else "#93C5FD")
         daily_tag = f"+{today_p:,.0f} ADDED" if today_p > 0 else f"{d_pct:.1f}% USED"
         hud_card(
             "DAILY BUFFER (DYNAMIC)",
-            f"{rem_d:,.2f} USD",
+            f"{rem_d:,.2f} {_cc()}",
             f"Base {base_d:,.2f} {today_p:+,.2f} Today P&L (Open Risk -{open_r:,.2f})",
             daily_col,
             daily_tag
@@ -2218,7 +3425,7 @@ elif page == "Drawdown Monitor":
         max_tag = f"+{tot_p:,.0f} ADDED" if tot_p > 0 else f"{m_pct:.1f}% USED"
         hud_card(
             "MAX BUFFER (DYNAMIC)",
-            f"{rem_m:,.2f} USD",
+            f"{rem_m:,.2f} {_cc()}",
             f"Base {base_m:,.2f} {tot_p:+,.2f} Total P&L (Open Risk -{open_r:,.2f})",
             max_col,
             max_tag
@@ -2226,8 +3433,8 @@ elif page == "Drawdown Monitor":
     with d4:
         hud_card(
             "TODAY'S P&L BUFFER IMPACT",
-            f"{today_p:+,.2f} USD",
-            f"Effective Day Buffer: {eff_d:,.2f} USD",
+            f"{today_p:+,.2f} {_cc()}",
+            f"Effective Day Buffer: {eff_d:,.2f} {_cc()}",
             "#34D399" if today_p >= 0 else "#FB7185",
             "PROFIT + / LOSS -"
         )
@@ -2239,28 +3446,42 @@ elif page == "Drawdown Monitor":
             f'<span style="font-family:Space Grotesk,sans-serif;font-size:1.15rem;font-weight:800;color:#F8FAFC;">📊 Live Dynamic Buffer Breakdown (Profit Adds · Loss Subtracts)</span>'
             f'<span class="bb-live-pill">AUTO-UPDATED FROM JOURNAL</span></div>'
             f'<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px;">'
-            f'<div class="bb-sub-box"><div class="bb-mini-lbl">1. BASE DAILY BUFFER ({global_daily_dd_limit:.1f}%)</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#F8FAFC;">{base_d:,.2f} USD</div><div style="color:#94A3B8;font-size:.74rem;">Starting day limit</div></div>'
-            f'<div class="bb-sub-box"><div class="bb-mini-lbl">2. TODAY REALIZED P&amp;L</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:{"#34D399" if today_p>=0 else "#FB7185"};">{today_p:+,.2f} USD</div><div style="color:#94A3B8;font-size:.74rem;">{"Added to buffer" if today_p>=0 else "Subtracted from buffer"}</div></div>'
-            f'<div class="bb-sub-box"><div class="bb-mini-lbl">3. EFFECTIVE DAY BUFFER</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#93C5FD;">{eff_d:,.2f} USD</div><div style="color:#94A3B8;font-size:.74rem;">{base_d:,.0f} {today_p:+,.0f}</div></div>'
-            f'<div class="bb-sub-box"><div class="bb-mini-lbl">4. NET AVAILABLE BUFFER</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#34D399;">{rem_d:,.2f} USD</div><div style="color:#94A3B8;font-size:.74rem;">After -{open_r:,.2f} open risk</div></div>'
+            f'<div class="bb-sub-box"><div class="bb-mini-lbl">1. BASE DAILY BUFFER ({global_daily_dd_limit:.1f}%)</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#F8FAFC;">{base_d:,.2f} {_cc()}</div><div style="color:#94A3B8;font-size:.74rem;">Starting day limit</div></div>'
+            f'<div class="bb-sub-box"><div class="bb-mini-lbl">2. TODAY REALIZED P&amp;L</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:{"#34D399" if today_p>=0 else "#FB7185"};">{today_p:+,.2f} {_cc()}</div><div style="color:#94A3B8;font-size:.74rem;">{"Added to buffer" if today_p>=0 else "Subtracted from buffer"}</div></div>'
+            f'<div class="bb-sub-box"><div class="bb-mini-lbl">3. EFFECTIVE DAY BUFFER</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#93C5FD;">{eff_d:,.2f} {_cc()}</div><div style="color:#94A3B8;font-size:.74rem;">{base_d:,.0f} {today_p:+,.0f}</div></div>'
+            f'<div class="bb-sub-box"><div class="bb-mini-lbl">4. NET AVAILABLE BUFFER</div><div style="font-family:Space Grotesk,sans-serif;font-size:1.35rem;font-weight:800;color:#34D399;">{rem_d:,.2f} {_cc()}</div><div style="color:#94A3B8;font-size:.74rem;">After -{open_r:,.2f} open risk</div></div>'
             f'</div>',
             unsafe_allow_html=True
         )
 
-        st.markdown(f"#### Daily Drawdown Risk Consumption ({d_pct:.1f}% Consumed · {rem_d:,.2f} USD Remaining)")
+        st.markdown(f"#### Daily Drawdown Risk Consumption ({d_pct:.1f}% Consumed · {rem_d:,.2f} {_cc()} Remaining)")
         st.progress(d_pct / 100.0)
-        st.caption(f"Formula: Base Daily Limit ({base_d:,.2f} USD) + Today's Realized P&L ({today_p:+,.2f} USD) = {eff_d:,.2f} USD Effective Daily Buffer | Minus Open Risk ({open_r:,.2f} USD) = {rem_d:,.2f} USD Available.")
+        st.caption(f"Formula: Base Daily Limit ({base_d:,.2f} {_cc()}) + Today's Realized P&L ({today_p:+,.2f} {_cc()}) = {eff_d:,.2f} {_cc()} Effective Daily Buffer | Minus Open Risk ({open_r:,.2f} {_cc()}) = {rem_d:,.2f} {_cc()} Available.")
 
-        st.markdown(f"#### Maximum Drawdown Risk Consumption ({m_pct:.1f}% Consumed · {rem_m:,.2f} USD Remaining)")
+        st.markdown(f"#### Maximum Drawdown Risk Consumption ({m_pct:.1f}% Consumed · {rem_m:,.2f} {_cc()} Remaining)")
         st.progress(m_pct / 100.0)
-        st.caption(f"Formula: Base Max Limit ({base_m:,.2f} USD) + Total Realized P&L ({tot_p:+,.2f} USD) = {eff_m:,.2f} USD Effective Max Buffer | Minus Open Risk ({open_r:,.2f} USD) = {rem_m:,.2f} USD Available.")
+        st.caption(f"Formula: Base Max Limit ({base_m:,.2f} {_cc()}) + Total Realized P&L ({tot_p:+,.2f} {_cc()}) = {eff_m:,.2f} {_cc()} Effective Max Buffer | Minus Open Risk ({open_r:,.2f} {_cc()}) = {rem_m:,.2f} {_cc()} Available.")
+
+    with st.container(border=True):
+        st.markdown('<div style="font-family:Space Grotesk,sans-serif;font-size:1.15rem;font-weight:800;color:#F8FAFC;">🔔 Drawdown Alert (Pop-up + Sound)</div>', unsafe_allow_html=True)
+        st.caption("You get a pop-up with an alarm sound when your daily (or maximum) drawdown is about to be hit, and again if it is hit.")
+        al1, al2, al3 = st.columns([1.2, 1.2, 2.6], vertical_alignment="center")
+        with al1:
+            st.toggle("Alert ON", key="dd_alert_enabled", on_change=persist_all_state_now)
+        with al2:
+            st.toggle("Alert sound", key="dd_alert_sound", on_change=persist_all_state_now)
+        with al3:
+            st.slider("Warn me when this % of my drawdown limit is used", min_value=50, max_value=99, step=1, key="dd_alert_threshold_int", on_change=lambda: st.session_state.update(dd_alert_threshold=float(st.session_state.dd_alert_threshold_int)))
+        if st.button("▶ Test pop-up & sound", key="dd_alert_test_btn", use_container_width=True):
+            st.session_state["dd_alert_force_test"] = True
+            st.rerun()
 
     if eff_d <= 0 or rem_d <= 0 or eff_m <= 0 or rem_m <= 0:
-        alert("danger", "HARD KILL-SWITCH TRIGGERED: Your dynamic drawdown buffer has reached 0.00 USD! Close open positions and halt trading for 24 hours.")
+        alert("danger", f"HARD KILL-SWITCH TRIGGERED: Your dynamic drawdown buffer has reached 0.00 {_cc()}! Close open positions and halt trading for 24 hours.")
     elif d_pct >= 75 or m_pct >= 75:
         alert("warning", "DRAWDOWN WARNING (>75% Buffer Used): Reduce risk per trade to 0.25%–0.50% until your buffer recovers.")
     else:
-        alert("success", f"GOVERNANCE STATUS GREEN: You have {rem_d:,.2f} USD in your Daily Buffer and {rem_m:,.2f} USD in your Maximum Buffer.")
+        alert("success", f"GOVERNANCE STATUS GREEN: You have {rem_d:,.2f} {_cc()} in your Daily Buffer and {rem_m:,.2f} {_cc()} in your Maximum Buffer.")
 
 
 # =========================================================
@@ -2270,27 +3491,44 @@ elif page == "AI Analyst":
     st.markdown('<div class="bb-kicker">CRYPTO RISK AI · PERFORMANCE AUDITOR &amp; REAL-TIME ECONOMIC CALENDAR</div>', unsafe_allow_html=True)
     st.title("AI Analyst")
 
+    # Keeps the news live: every 60s this page re-checks the feed (it only downloads when the copy is 10+ min old)
+    st.session_state["_cal_tick_seen"] = False
+    if hasattr(st, "fragment"):
+        @st.fragment(run_every="60s")
+        def _calendar_live_tick():
+            if not st.session_state.get("_cal_tick_seen"):
+                st.session_state["_cal_tick_seen"] = True      # first run of this page load: do nothing
+                return
+            refresh_live_calendar()
+            st.rerun()                                         # redraw countdowns and any new numbers
+        _calendar_live_tick()
+
     live_events_raw = load_live_economic_events()
+    cal_status = get_calendar_status()
 
     ai_k1, ai_k2, ai_k3, ai_k4 = st.columns(4)
     best_pair_lbl = metrics["top_symbols"][0]["symbol"] if metrics["top_symbols"] else "BTCUSDT"
     best_sess_lbl = max(metrics["session_stats"].items(), key=lambda x: x[1]["pnl"])[0] if metrics["trades"] else "London"
     with ai_k1:
-        hud_card("PORTFOLIO EXPECTANCY", f"{metrics['expectancy']:+,.2f} USD", f"Across {metrics['total_trades']} audited trades", "#34D399" if metrics["expectancy"] >= 0 else "#FB7185", "AI EDGE")
+        hud_card("PORTFOLIO EXPECTANCY", f"{metrics['expectancy']:+,.2f} {_cc()}", f"Across {metrics['total_trades']} audited trades", "#34D399" if metrics["expectancy"] >= 0 else "#FB7185", "AI EDGE")
     with ai_k2:
         hud_card("ALPHA SYMBOL & SESSION", f"{best_pair_lbl}", f"Best Window: {best_sess_lbl} Session", "#93C5FD", "FOCUS")
     with ai_k3:
         hud_card(f"ACTIVE {tz_code} CLOCK", f"{clean_time_str}", f"{now_local.strftime('%d %b %Y')} · {active_tz['label']}", "#C4B5FD", f"LIVE {tz_code}", val_id="bb-ai-active-clock")
     with ai_k4:
-        hud_card("LIVE MACRO DB EVENTS", f"{len(live_events_raw)} Synced", f"7-Day Rolling Schedule ({tz_code})", "#34D399", "SQLITE LIVE")
+        if cal_status["updated"]:
+            _upd = cal_status["updated"].astimezone(ZoneInfo(tz_name)).strftime("%I:%M %p")
+            hud_card("LIVE NEWS FEED", f"{len(live_events_raw)} Events", f"Updated {_upd} {tz_code} · refreshes every 10 min", "#34D399", "LIVE")
+        else:
+            hud_card("LIVE NEWS FEED", "OFFLINE", "Could not reach the news feed yet", "#FB7185", "RETRYING")
 
     st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
     with st.container(border=True):
         st.markdown(
             '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">'
-            '<div><span style="font-family:Space Grotesk,sans-serif;font-size:1.25rem;font-weight:800;color:#F8FAFC;">🧠 1. Overall Trade Journal AI Performance Audit</span>'
-            '<div style="color:#94A3B8;font-size:.80rem;">Comprehensive evaluation of your execution strengths, statistical leaks, and actionable optimization plan</div></div>'
+            '<div><span style="font-family:Space Grotesk,sans-serif;font-size:1.25rem;font-weight:800;color:#F8FAFC;">🧠 1. Overall Trade Journal Review</span>'
+            '<div style="color:#94A3B8;font-size:.80rem;">A simple, easy-to-read review of all your trades: what works, what hurts, and what to do next</div></div>'
             '<span class="bb-live-pill">FULL JOURNAL INTELLIGENCE</span></div>',
             unsafe_allow_html=True
         )
@@ -2299,59 +3537,70 @@ elif page == "AI Analyst":
         else:
             worst_sess = min(metrics["session_stats"].items(), key=lambda x: x[1]["pnl"])[0]
             do_best = [
-                f"Top Alpha Asset: {best_pair_lbl} is your highest-performing instrument.",
-                f"Peak Liquidity Window: Generated {metrics['session_stats'][best_sess_lbl]['pnl']:+,.2f} USD ({metrics['session_stats'][best_sess_lbl]['win_rate']:.1f}% win rate) during the {best_sess_lbl} session.",
-                f"Positive Expectancy Edge: Averaging {metrics['expectancy']:+,.2f} USD net return per executed trade." if metrics["expectancy"] >= 0 else f"Winner Capture Efficiency: Winning executions average +{metrics['avg_winner']:,.2f} USD."
+                f"Your best pair is {best_pair_lbl}. It makes you the most money.",
+                f"Your best time to trade is the {best_sess_lbl} session: {metrics['session_stats'][best_sess_lbl]['pnl']:+,.2f} {_cc()} with {metrics['session_stats'][best_sess_lbl]['win_rate']:.0f}% wins.",
+                f"On average each trade makes you {metrics['expectancy']:+,.2f} {_cc()}. That is a positive edge." if metrics["expectancy"] >= 0 else f"When you win, you win about +{metrics['avg_winner']:,.2f} {_cc()} on average.",
             ]
+            if metrics["max_win_streak"] >= 3:
+                do_best.append(f"Your longest winning streak is {metrics['max_win_streak']} trades in a row. You can stay consistent.")
             leaks = []
             if metrics["win_rate"] < 45:
-                leaks.append(f"Low Strike Rate ({metrics['win_rate']:.1f}%): Premature entries prior to HTF confirmation are triggering avoidable stop-outs.")
+                leaks.append(f"You win only {metrics['win_rate']:.0f}% of your trades. You may be entering too early. Wait for confirmation first.")
             if abs(metrics["avg_loser"]) > metrics["avg_winner"] and metrics["avg_winner"] > 0:
-                leaks.append(f"Asymmetric Loss Magnitude: Average loss ({metrics['avg_loser']:,.2f} USD) exceeds average winner (+{metrics['avg_winner']:,.2f} USD).")
+                leaks.append(f"Your average loss ({metrics['avg_loser']:,.2f} {_cc()}) is bigger than your average win (+{metrics['avg_winner']:,.2f} {_cc()}). Cut losses sooner or let winners run longer.")
             if metrics["session_stats"][worst_sess]["pnl"] < 0:
-                leaks.append(f"Session Drawdown Leak ({worst_sess}): Net drawdown of {metrics['session_stats'][worst_sess]['pnl']:,.2f} USD concentrated in {worst_sess} hours.")
+                leaks.append(f"You lose money in the {worst_sess} session ({metrics['session_stats'][worst_sess]['pnl']:,.2f} {_cc()}). Trade less or smaller in that session.")
             if metrics["total_fees"] > max(metrics["gross_profit"] * 0.15, 1.0):
-                leaks.append(f"Commission Erosion: Fees (-{metrics['total_fees']:,.2f} USD) are reducing net profitability.")
+                leaks.append(f"Fees are eating your profit ({metrics['total_fees']:,.2f} {_cc()} paid in total). Try limit orders.")
+            if metrics["max_loss_streak"] >= 3:
+                leaks.append(f"Your longest losing streak is {metrics['max_loss_streak']} trades in a row. After 3 losses, take a break.")
             if not leaks:
-                leaks.append("No major statistical leaks detected — continue enforcing the 1.0% maximum risk-per-trade rule.")
+                leaks.append("No big problems found. Keep risking 1% or less on each trade.")
 
             imp_plan = [
-                f"1. Concentrate 70% of weekly capital deployment during the {best_sess_lbl} session on {best_pair_lbl} and top-ranked pairs.",
-                "2. Run every setup through the Risk Calculator prior to entry to enforce a strict 1.0% equity risk ceiling.",
-                "3. Replace market orders with Limit Post-Only entries to cut commission drag by up to 50%."
+                f"1. Spend most of your trading time in the {best_sess_lbl} session on {best_pair_lbl}.",
+                "2. Use the Risk Calculator before every trade so one loss stays around 1% of your account.",
+                "3. Use limit orders when you can. They usually cost less in fees.",
+                "4. Tick your pre-trade checklist and write a short review after every trade.",
             ]
 
             oa1, oa2, oa3 = st.columns(3)
             with oa1:
                 items_html = "".join(f'<div class="bb-ai-item">✦ {html.escape(x)}</div>' for x in do_best)
-                st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #34D399;"><div class="bb-ai-pillar-head" style="color:#34D399;"><span>✅</span><span>Core Strengths &amp; Edge</span></div>{items_html}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #34D399;"><div class="bb-ai-pillar-head" style="color:#34D399;"><span>✅</span><span>What You Do Well</span></div>{items_html}</div>', unsafe_allow_html=True)
             with oa2:
                 items_html = "".join(f'<div class="bb-ai-item">✦ {html.escape(x)}</div>' for x in leaks)
-                st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #FB7185;"><div class="bb-ai-pillar-head" style="color:#FB7185;"><span>⚠️</span><span>Identified Weaknesses &amp; Leaks</span></div>{items_html}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #FB7185;"><div class="bb-ai-pillar-head" style="color:#FB7185;"><span>⚠️</span><span>Where You Lose Money</span></div>{items_html}</div>', unsafe_allow_html=True)
             with oa3:
                 items_html = "".join(f'<div class="bb-ai-item">✦ {html.escape(x)}</div>' for x in imp_plan)
-                st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #60A5FA;"><div class="bb-ai-pillar-head" style="color:#93C5FD;"><span>🚀</span><span>Actionable Improvement Plan</span></div>{items_html}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #60A5FA;"><div class="bb-ai-pillar-head" style="color:#93C5FD;"><span>🚀</span><span>Your Action Plan</span></div>{items_html}</div>', unsafe_allow_html=True)
 
     st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
     with st.container(border=True):
         st.markdown(
             '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">'
-            '<div><span style="font-family:Space Grotesk,sans-serif;font-size:1.25rem;font-weight:800;color:#F8FAFC;">🔍 2. Personal Per-Trade AI Coach</span>'
-            '<div style="color:#94A3B8;font-size:.80rem;">Granular single-trade diagnostic evaluating execution quality, mistakes, and next-setup refinements</div></div>'
-            '<span class="bb-live-pill">SINGLE-TRADE DIAGNOSTICS</span></div>',
+            '<div><span style="font-family:Space Grotesk,sans-serif;font-size:1.25rem;font-weight:800;color:#F8FAFC;">🔍 2. Personal AI Coach</span>'
+            '<div style="color:#94A3B8;font-size:.80rem;">Pick one trade. Your coach explains it in simple words and compares it with your other trades.</div></div>'
+            '<span class="bb-live-pill">ONE-TRADE REVIEW</span></div>',
             unsafe_allow_html=True
         )
         if not metrics["trades"]:
-            alert("info", "No completed trades available yet. Record a trade in Trade to inspect per-trade AI diagnostics.")
+            alert("info", "No completed trades yet. Add a trade in the Trade page and your Personal AI Coach will review it.")
         else:
             rev_trades = list(reversed(metrics["trades"]))
-            label_map = {f"Trade #{t['id']}  |  {t['trade_date']}  |  {t['asset']} ({t['direction'].upper()} · {t['session']})  |  Net P&L: {t['net_pnl']:+,.2f} USD": t for t in rev_trades}
+            label_map = {f"Trade #{t['id']}  |  {t['trade_date']}  |  {t['asset']} ({t['direction'].upper()} · {t['session']})  |  Net P&L: {t['net_pnl']:+,.2f} {_cc()}": t for t in rev_trades}
             keys_list = list(label_map.keys())
             def_idx = next((i for i, k_s in enumerate(keys_list) if label_map[k_s]["id"] == st.session_state.selected_journal_trade_id), 0)
-            chosen_lbl = st.selectbox("Select Execution from Trading History:", keys_list, index=def_idx, key="ai_single_trade_picker")
+            chosen_lbl = st.selectbox("Choose a trade to review:", keys_list, index=def_idx, key="ai_single_trade_picker")
             chosen_tr = label_map[chosen_lbl]
             audit = audit_single_trade_ai(chosen_tr, metrics, capital)
+
+            st.markdown(
+                f'<div class="bb-sub-box" style="margin:6px 0 12px;"><div class="bb-mini-lbl" style="color:#93C5FD;">IN SIMPLE WORDS</div>'
+                f'<div style="color:#E2E8F0;font-size:.95rem;line-height:1.6;">{html.escape(audit["summary"])}</div></div>',
+                unsafe_allow_html=True
+            )
 
             st1, st2, st3 = st.columns(3)
             with st1:
@@ -2359,10 +3608,20 @@ elif page == "AI Analyst":
                 st.markdown(f'<div class="bb-ai-pillar" style="border-left:4px solid #34D399;"><div class="bb-ai-pillar-head" style="color:#34D399;"><span>✅</span><span>What Went Well</span></div>{s_html}</div>', unsafe_allow_html=True)
             with st2:
                 m_html = "".join(f'<div class="bb-ai-item">✦ {html.escape(x)}</div>' for x in audit["mistakes"])
-                st.markdown(f'<div class="bb-ai-pillar" style="border-left:4px solid #FB7185;"><div class="bb-ai-pillar-head" style="color:#FB7185;"><span>⚠️</span><span>Execution Mistakes</span></div>{m_html}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="bb-ai-pillar" style="border-left:4px solid #FB7185;"><div class="bb-ai-pillar-head" style="color:#FB7185;"><span>⚠️</span><span>What Went Wrong</span></div>{m_html}</div>', unsafe_allow_html=True)
             with st3:
                 i_html = "".join(f'<div class="bb-ai-item">✦ {html.escape(x)}</div>' for x in audit["improvements"])
-                st.markdown(f'<div class="bb-ai-pillar" style="border-left:4px solid #8B5CF6;"><div class="bb-ai-pillar-head" style="color:#C4B5FD;"><span>🚀</span><span>How To Improve Next Time</span></div>{i_html}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="bb-ai-pillar" style="border-left:4px solid #8B5CF6;"><div class="bb-ai-pillar-head" style="color:#C4B5FD;"><span>🚀</span><span>How To Do Better</span></div>{i_html}</div>', unsafe_allow_html=True)
+
+            st.markdown('<div style="font-family:Space Grotesk,sans-serif;font-size:1.05rem;font-weight:800;color:#F8FAFC;margin:14px 0 6px;">🔬 Deep Dive Into This Trade</div>', unsafe_allow_html=True)
+            dd_cols = st.columns(2)
+            for di, (d_icon, d_title, d_lines) in enumerate(audit["deep"]):
+                with dd_cols[di % 2]:
+                    lines_html = "".join(f'<div class="bb-ai-item">• {html.escape(x)}</div>' for x in d_lines)
+                    st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #3B82F6;margin-bottom:10px;"><div class="bb-ai-pillar-head" style="color:#93C5FD;"><span>{d_icon}</span><span>{html.escape(d_title)}</span></div>{lines_html}</div>', unsafe_allow_html=True)
+
+            plan_html = "".join(f'<div class="bb-ai-item">{n}. {html.escape(x)}</div>' for n, x in enumerate(audit["plan"], 1))
+            st.markdown(f'<div class="bb-ai-pillar" style="border-top:3px solid #34D399;"><div class="bb-ai-pillar-head" style="color:#34D399;"><span>🎯</span><span>Your Plan For The Next Trade</span></div>{plan_html}</div>', unsafe_allow_html=True)
 
     st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
@@ -2372,7 +3631,7 @@ elif page == "AI Analyst":
             st.markdown(
                 f'<div style="margin-bottom:8px;">'
                 f'<span style="font-family:Space Grotesk,sans-serif;font-size:1.55rem;font-weight:800;color:#F8FAFC;">Economic Calendar</span>'
-                f'<div style="color:#94A3B8;font-size:.82rem;">Real-Time Macro Database (Today, Tomorrow &amp; Rolling 7-Day Current Week) · Synced to <strong style="color:#93C5FD;">{active_tz["label"]} ({tz_code})</strong></div>'
+                f'<div style="color:#94A3B8;font-size:.82rem;">Live market news (this week &amp; next week) · Impact: High / Medium / Low · Times shown in <strong style="color:#93C5FD;">{active_tz["label"]} ({tz_code})</strong></div>'
                 f'</div>',
                 unsafe_allow_html=True
             )
@@ -2417,7 +3676,7 @@ elif page == "AI Analyst":
         with flt_c1:
             imp_choice = st.radio("Impact Filter", ["All", "High", "Med", "Low"], horizontal=True, label_visibility="collapsed", key="ecal_imp_radio")
         with flt_c2:
-            cntry_choice = st.selectbox("Country Filter", ["All Countries", "USD", "EUR", "JPY", "GBP", "CNY"], label_visibility="collapsed", key="ecal_country_sel")
+            cntry_choice = st.selectbox("Country Filter", ["All Countries"] + sorted({e["currency"] for e in live_events_raw} | {"USD", "EUR", "GBP", "JPY"}), label_visibility="collapsed", key="ecal_country_sel")
         with flt_c3:
             ev_search_q = st.text_input("Search events", placeholder="🔍 Search live events (NFP, ISM, Unemployment, Retail Sales, Fed)...", label_visibility="collapsed", key="ecal_search_box")
 
@@ -2473,7 +3732,11 @@ elif page == "AI Analyst":
                 continue
             filtered_evs.append(ev)
 
-        st.caption(f"{len(filtered_evs)} LIVE DATABASE EVENTS · TIMEZONE: {tz_code} ({active_tz['label']}) · CLICK 'PREDICT AI REPORT' FOR SMC HTF STRUCTURE, LIQUIDITY & ORDER BLOCK ANALYSIS")
+        st.caption(f"{len(filtered_evs)} LIVE NEWS EVENTS · TIMEZONE: {tz_code} ({active_tz['label']}) · AUTO-UPDATES EVERY MINUTE · 'ACTUAL' NUMBERS ARE NOT IN THE FREE FEED — USE '＋ Sync / Add Live News Event' TO TYPE ONE IN")
+        if cal_status["error"] and not cal_status["feed_count"]:
+            alert("warning", "Could not download the live news feed right now (" + cal_status["error"] + "). I will retry automatically. Check the server's internet connection if this stays.")
+        elif cal_status["error"]:
+            alert("info", "The news feed had a small hiccup, so you are seeing the last good copy. It retries automatically.")
 
         if not filtered_evs:
             alert("info", "No events match the selected filter tab. Switch to 'All' or 'Upcoming' to view scheduled releases.")
@@ -2563,6 +3826,125 @@ elif page == "AI Analyst":
 
 
 # =========================================================
+# 7. ACCOUNTS & GUARDRAILS  (opened from the small account icon)
+# =========================================================
+elif page == "Accounts":
+    st.markdown(GR_CSS, unsafe_allow_html=True)
+    ss = st.session_state
+    _aid = ss.account_id
+    _accts_now = load_accounts()
+    _cur_name = next((a["name"] for a in _accts_now if a["id"] == _aid), "Account 1")
+    _add = bool(ss.get("gr_add_mode"))
+
+    _pad_l, _mid, _pad_r = st.columns([0.7, 6.6, 0.7])
+    with _mid:
+        # ---- top row: back, your accounts (click to switch), add more ----
+        _chips = _accts_now[:6]
+        _tc = st.columns([1.1] + [1.35] * len(_chips) + [1.35, 0.01 + max(0, 6 - len(_chips)) * 1.0])
+        with _tc[0]:
+            st.button("← Back", key="gr_back_btn", on_click=_gr_back, use_container_width=True)
+        for _i, _a in enumerate(_chips):
+            with _tc[1 + _i]:
+                _on = (_a["id"] == _aid) and not _add
+                if st.button(("● " if _a["id"] == _aid else "") + _a["name"], key=f"gr_sw_{_a['id']}",
+                             type="primary" if _on else "secondary", use_container_width=True):
+                    if _a["id"] != _aid:
+                        switch_account(_a["id"])
+                    else:
+                        _gr_reset()
+                    st.rerun()
+        with _tc[1 + len(_chips)]:
+            st.button("＋ Add more", key="gr_add_more", on_click=_gr_enter_add, use_container_width=True,
+                      type="primary" if _add else "secondary")
+
+        st.markdown(
+            '<div class="gr-hero"><div class="gr-hero-k">ACCOUNTS &amp; RISK GUARDRAILS</div>'
+            f'<div class="gr-hero-t">{"Add new account" if _add else html.escape(_cur_name)}</div>'
+            f'<div class="gr-hero-s">{"Enter the account you trade manually and set its risk limits." if _add else "Edit this account and press Save changes."}</div></div>',
+            unsafe_allow_html=True
+        )
+
+        # ---- draft values (applied only when you press Save / Create) ----
+        for _k in GR_SPECS:
+            _gr_init(_k)
+        _gr_cur_init()
+        if "gr_name" not in ss: ss["gr_name"] = "" if _add else _cur_name
+        if "gr_balance" not in ss: ss["gr_balance"] = 10000.0 if _add else float(ss.account_capital)
+
+        _flash = ss.pop("gr_flash", None)
+        if _flash:
+            (st.warning if _flash.startswith("!") else st.success)(_flash.lstrip("!"))
+
+        with st.container(border=True):
+            st.markdown('<div class="gr-sec"><span class="gr-sec-n">1</span>ACCOUNT</div>', unsafe_allow_html=True)
+            ac1, ac2 = st.columns([1.6, 1])
+            with ac1:
+                st.text_input("Account name", key="gr_name", max_chars=30, placeholder="e.g. Prop Firm 100K / Live / Demo")
+            with ac2:
+                st.number_input("Starting balance", min_value=1.0, step=100.0, key="gr_balance")
+            _gr_cur_picker()
+
+            st.markdown('<div class="gr-sec" style="margin-top:1.3rem;"><span class="gr-sec-n">2</span>RISK GUARDRAILS</div>', unsafe_allow_html=True)
+            _gr_row("risk", "Risk per trade", "Share of your balance on one trade")
+            _gr_row("daily", "Daily drawdown limit", "Stop trading for the day after this")
+            _gr_row("maxdd", "Max drawdown limit", "Overall account drawdown you never cross")
+
+            d_name = str(ss.get("gr_name", "")).strip()[:30]
+            d_bal = float(ss.get("gr_balance", 10000.0))
+            d_cur = _gr_cur_value()
+            d_sym = CURRENCIES.get(d_cur, "$")
+            d = {k: _gr_value(k) for k in GR_SPECS}
+
+            st.markdown(
+                '<div class="gr-mini">'
+                f'<div><i>RISK PER TRADE</i><b>{_fm(d_bal * d["risk"] / 100, d_sym)}</b></div>'
+                f'<div><i>MAX LOSS PER DAY</i><b>{_fm(d_bal * d["daily"] / 100, d_sym)}</b></div>'
+                f'<div><i>MAX DRAWDOWN</i><b>{_fm(d_bal * d["maxdd"] / 100, d_sym)}</b></div></div>',
+                unsafe_allow_html=True
+            )
+
+            _dirty = (
+                d_name != _cur_name
+                or abs(d_bal - float(ss.account_capital)) > 1e-9
+                or d_cur != ss.account_currency
+                or any(abs(float(d[k]) - float(ss[GR_SPECS[k]["canon"]])) > 1e-9 for k in GR_SPECS)
+            )
+            if d["risk"] > d["daily"]:
+                st.warning("Risk per trade is bigger than your daily drawdown limit. A single loss would break the day.")
+            if d["daily"] > d["maxdd"]:
+                st.warning("Daily drawdown limit is bigger than your max drawdown limit.")
+
+            st.markdown("<div style='height:4px;'></div>", unsafe_allow_html=True)
+            if _add:
+                sb1, sb2 = st.columns([2, 1])
+                with sb1:
+                    st.button("✅  Create account & open it", type="primary", use_container_width=True, on_click=_gr_create, key="gr_create_btn")
+                with sb2:
+                    st.button("Cancel", use_container_width=True, on_click=_gr_reset, key="gr_cancel_btn")
+            else:
+                sb1, sb2, sb3 = st.columns([1.25, 0.9, 1.6], vertical_alignment="center")
+                with sb1:
+                    st.button("💾  Save changes", type="primary", use_container_width=True, on_click=_gr_save, key="gr_save_btn")
+                with sb2:
+                    st.button("↺  Reset", use_container_width=True, on_click=_gr_reset, key="gr_reset_btn", disabled=not _dirty)
+                with sb3:
+                    st.markdown(
+                        '<span class="gr-pill gr-pill-warn">● Unsaved changes</span>' if _dirty
+                        else '<span class="gr-pill gr-pill-ok">✓ All changes saved</span>',
+                        unsafe_allow_html=True
+                    )
+
+        if not _add and _aid != "main":
+            with st.expander("Delete this account", expanded=False):
+                _conf = st.checkbox("I understand: this permanently removes all its trades and settings.", key=f"gr_del_conf_{_aid}")
+                if st.button("🗑 Delete this account", key=f"gr_del_{_aid}", disabled=not _conf, use_container_width=True):
+                    _del_id = _aid
+                    switch_account("main")
+                    delete_account(_del_id)
+                    st.rerun()
+
+
+# =========================================================
 # 6. OVERVIEW
 # =========================================================
 elif page == "Overview":
@@ -2583,23 +3965,23 @@ elif page == "Overview":
         ),
         (
             "📜", "Trades & Trading History", "Trade", "Open Trade & History →",
-            "Manage your active open positions, close trades directly into your journal, or manually log completed trades with Pre-Trade Thesis, Post-Trade Review, Psychology tags, Execution Checklist, and chart screenshots.",
-            ["Manual Trade Entry", "Chart Screenshot Log", "Execution Checklist"]
+            "Manage your active open positions, close trades directly into your journal, or manually log completed trades with your own custom Pre-Trade Checklist, Post-Trade Review, Psychology notes and chart screenshots. Pair list has an 'Other / Custom' box for any symbol.",
+            ["Manual Trade Entry", "Custom Checklist", "Any Custom Pair"]
         ),
         (
             "🛡", "Drawdown Monitor", "Drawdown Monitor", "Open Drawdown Monitor →",
-            "Dynamic prop-firm and portfolio risk governance engine where daily profits automatically add to your daily buffer (+Profit) and losses subtract (-Loss), tracking Live Account Equity, Peak High-Water Mark, and automated kill-switch protection.",
-            ["Dynamic +Profit Buffer", "Trailing Max DD", "Kill-Switch Alerts"]
+            "Dynamic prop-firm and portfolio risk governance engine where daily profits automatically add to your daily buffer (+Profit) and losses subtract (-Loss), tracking Live Account Equity, Peak High-Water Mark, and automated kill-switch protection. A pop-up with alarm sound warns you before the daily drawdown is hit.",
+            ["Dynamic +Profit Buffer", "Pop-up + Sound Alert", "Kill-Switch"]
         ),
         (
             "🧠", "AI Analyst & Economic Calendar", "AI Analyst", "Open AI Analyst →",
-            "Combines an Overall Trade Journal AI Diagnostic and Per-Trade AI Coach with a real-time SQLite-backed Economic Calendar synced to your chosen country timezone and Smart Money Concepts (HTF Structure, Liquidity Pools, Discount/Premium Zones, Order Blocks) predictions.",
-            ["Per-Trade AI Coach", "Live Macro Calendar", "SMC News Predictions"]
+            "Combines an easy-to-read Overall Trade Journal Review and a Personal AI Coach (deep review of one trade) with a live economic news calendar (High / Medium / Low impact) in your chosen timezone, plus Smart Money Concepts predictions.",
+            ["Personal AI Coach", "Live News Calendar", "SMC News Predictions"]
         ),
         (
             "💾", "Instant + 1-Second Persistent SQLite Auto-Save", "Risk Calculator", "Verify Persistent Calculator →",
-            "Every Risk Calculator input, account setting, drawdown limit, timezone selection, active position, and manual journal entry is persisted immediately on change and synced every 1 second to SQLite so refreshing or reopening the browser never loses your updated values.",
-            ["Instant + 1s Auto-Save", "Zero Refresh Data Loss", "Persistent SQLite DB"]
+            "Every Risk Calculator input, account setting, drawdown limit, timezone selection, active position, checklist and journal entry is saved instantly. Each phone or browser has its own private data, and each device can keep several trading accounts, each with its own trades and settings.",
+            ["Separate Data Per Device", "Multiple Accounts", "Persistent SQLite DB"]
         )
     ]
 
